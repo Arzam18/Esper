@@ -358,7 +358,7 @@ esper -t 4 bench
 | `OwnBook` | false | Play opening moves from the book |
 | `BookFile` | `<embedded>` | The built-in book, or the path of any Polyglot `.bin` book |
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
-| `BookMinWeight` | 10 | Never draw a book move weighing less than this percentage of the position's heaviest one |
+| `BookMinWeight` | 10 | Never draw a book or preparation move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
 | `PrepFile` | `esper-prep.bin` | The engine's own preparation, written by `prepare` and played from before the book |
 | `PrepDir` | `prep` | The folder with one preparation file per opponent (`NAME.bin`), used in place of `PrepFile` when `UCI_Opponent` names that opponent. Like `PrepFile` it may be an absolute path; a relative one is looked up in the working directory and beside the executable |
@@ -591,7 +591,8 @@ ever added.
 It writes `esper-prep.bin` from the games against opponents rated 2850 and up,
 and `prep/NAME.bin` for every opponent met 40 times or more, in which the
 games against that opponent count first. The engine plays from these before
-its book, drawing among a position's moves by weight (see `PrepFile` and
+its book, drawing among a position's moves by weight and leaving out those
+under `BookMinWeight` percent of the heaviest (see `PrepFile` and
 `UCI_Opponent`). Run it again whenever there are new games.
 
 `tools/prepfor.py` does the same for one opponent from that opponent's own

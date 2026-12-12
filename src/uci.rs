@@ -964,10 +964,11 @@ impl Engine {
         // the book's moves, and its lines run on past the book, so `BookDepth`
         // does not cut them. Only its move to play counts, never a candidate.
         // A file from `tools/repertoire.py` weighs several moves, and one is
-        // drawn by weight; a move with weight zero is never played.
+        // drawn by weight among those `BookMinWeight` lets through, as in the
+        // book; a move with weight zero is never played.
         if let Some(b) = &self.prep {
             if b.moves(pos).iter().any(|m| m.weight > 0) {
-                if let Some(m) = b.probe(pos, false, 1, fresh) {
+                if let Some(m) = b.probe(pos, false, self.book_min_weight.max(1), fresh) {
                     return Some((m, BookFrom::new("prep", &b.name)));
                 }
             }
