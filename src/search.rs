@@ -32,6 +32,33 @@ pub const NONE: i32 = 32002;
 // History table ranges and starting values.
 const MAIN_HIST_LIMIT: i32 = 7183;
 const CAPTURE_HIST_LIMIT: i32 = 10692;
+
+type CaptureHist = [[[i16; 16]; 64]; 16];
+
+/// Stockfish's capture_entry, flattened: [moved piece][to][captured type | to
+/// attacked << 3], always taken on the position before the move. En passant
+/// lands on an empty square (slot 0) and a capture-promotion is filed under the
+/// pawn, so every update goes to the entry move ordering reads.
+#[inline(always)]
+fn capture_key(pos: &Position, m: Move, threats: u64) -> usize {
+    let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
+    pc_of(pos, m) * 1024 + m.to() * 16 + (victim | ((threats >> m.to()) as usize & 1) << 3)
+}
+
+#[inline(always)]
+fn pc_of(pos: &Position, m: Move) -> usize {
+    unsafe { *pos.board.get_unchecked(m.from()) as usize }
+}
+
+#[inline(always)]
+fn cap_entry(h: &CaptureHist, key: usize) -> i16 {
+    h[key >> 10][(key >> 4) & 63][key & 15]
+}
+
+#[inline(always)]
+fn cap_entry_mut(h: &mut CaptureHist, key: usize) -> &mut i16 {
+    &mut h[key >> 10][(key >> 4) & 63][key & 15]
+}
 const CONT_HIST_LIMIT: i32 = 30000;
 const PAWN_HIST_LIMIT: i32 = 8192;
 /// Pawn-history entries per thread (Stockfish's PAWN_HISTORY_BASE_SIZE).
@@ -268,8 +295,9 @@ struct Stack {
     prior_nmp_fail_high: i32,
     /// Which continuation table this ply's move feeds: in check * 2 + capture.
     cont_block: usize,
-    /// This ply's move is a capture onto a square the opponent attacks.
-    cap_att: bool,
+    /// This ply's move's capture-history entry (`capture_key`, taken before the
+    /// move), for the bonus a capture gets when the reply fails low.
+    cap_key: u32,
 }
 
 /// Stockfish's reduction table: `SF_REDUCTIONS[i] = (2872.0 / 128.0 * (i as f64).ln()) as i32`.
@@ -384,8 +412,6 @@ pub struct Searcher {
     root_stats: Vec<RootStat>,
     /// Iterations that did not get the go-ahead to deepen (Stockfish's searchAgainCounter).
     search_again: i32,
-    /// Depth held back after fail highs on the first line (failHighRecovery).
-    fail_high_recovery: i32,
     /// Per-game time scale from the first move's clock (originalTimeAdjust); -1 unset.
     orig_time_adjust: f64,
     /// The clock (wtime/btime) drives this search.
@@ -1092,10 +1118,9 @@ impl Picker {
             if m == self.tt_move {
                 continue;
             }
-            let pc = unsafe { *pos.board.get_unchecked(m.from()) } as usize;
             // En passant lands on an empty square: no victim, as in Stockfish.
             let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(unsafe { *pos.board.get_unchecked(m.to()) }) };
-            let v = s.capture_hist[pc][m.to()][victim | ((threats >> m.to()) as usize & 1) << 3] as i32 + 7 * PIECE_VALUE[victim];
+            let v = s.capture_hist[pc_of(pos, m)][m.to()][victim | ((threats >> m.to()) as usize & 1) << 3] as i32 + 7 * PIECE_VALUE[victim];
             self.put(out, Ext { v, m, _pad: 0 });
             out += 1;
         }
@@ -1447,7 +1472,7 @@ impl Searcher {
                     tt_pv: false,
                     prior_nmp_fail_high: 0,
                     cont_block: 0,
-                    cap_att: false,
+                    cap_key: 0,
                 };
                 MAX_PLY + 8
             ]),
@@ -1480,7 +1505,6 @@ impl Searcher {
             pv_idx: 0,
             root_stats: Vec::new(),
             search_again: 0,
-            fail_high_recovery: 0,
             orig_time_adjust: -1.0,
             time_managed: false,
             movetime: None,
@@ -2039,10 +2063,7 @@ impl Searcher {
     }
 
     fn update_capture(&mut self, pos: &Position, m: Move, bonus: i32, threats: u64) {
-        let pc = pos.board[m.from()] as usize;
-        // En passant lands on an empty square: slot 0, as Stockfish's piece_on(to).
-        let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
-        hist_update(&mut self.capture_hist[pc][m.to()][victim | ((threats >> m.to()) as usize & 1) << 3], bonus, CAPTURE_HIST_LIMIT);
+        hist_update(cap_entry_mut(&mut self.capture_hist, capture_key(pos, m, threats)), bonus, CAPTURE_HIST_LIMIT);
     }
 
     /// Start loading the hash entry of the position after `m` as soon as the move
@@ -2082,7 +2103,7 @@ impl Searcher {
     fn make_null(&mut self, ply: usize) {
         self.ss[ply].mv = Move::NONE;
         self.ss[ply].cont = NO_CONT;
-        self.ss[ply].cap_att = false;
+        self.ss[ply].cap_key = 0;
         let (lo, hi) = self.pos.split_at_mut(ply + 1);
         lo[ply].make_null_into(&mut hi[0]);
         let key = self.pos[ply + 1].key;
@@ -2816,7 +2837,7 @@ impl Searcher {
                         continue;
                     }
                     self.prefetch_after(&pos, m);
-                    unsafe { &mut *ssp }.cap_att = (self.threat_info(ply).all >> m.to()) & 1 != 0;
+                    unsafe { &mut *ssp }.cap_key = capture_key(&pos, m, self.threat_info(ply).all) as u32;
                     self.make(ply, m, true);
                     let mut v = -self.qsearch::<false>(ply + 1, -pc_beta, -pc_beta + 1);
                     if v >= pc_beta && pc_depth > 0 {
@@ -2850,7 +2871,7 @@ impl Searcher {
                     }
                     tried += 1;
                     self.prefetch_after(&pos, m);
-                    unsafe { &mut *ssp }.cap_att = m.is_capture_stage() && (self.threat_info(ply).all >> m.to()) & 1 != 0;
+                    unsafe { &mut *ssp }.cap_key = capture_key(&pos, m, self.threat_info(ply).all) as u32;
                     self.make(ply, m, true);
                     let v = -self.search::<false>(ply + 1, -beta, -beta + 1, depth - 4, false);
                     self.unmake();
@@ -2948,12 +2969,12 @@ impl Searcher {
             // En passant targets an empty square: no victim, as in Stockfish.
             let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
             // The capture history is split by whether the target square is attacked.
-            let to_att = if capture || gives_check {
-                ((*threats.get_or_insert_with(|| self.threat_info(ply).all) >> m.to()) & 1) as usize
+            let cap_key = if capture || gives_check {
+                capture_key(&pos, m, *threats.get_or_insert_with(|| self.threat_info(ply).all))
             } else {
                 0
             };
-            let capt_hist = self.capture_hist[pc][m.to()][victim | to_att << 3] as i32;
+            let capt_hist = if capture || gives_check { cap_entry(&self.capture_hist, cap_key) as i32 } else { 0 };
             let new_depth_base = depth - 1;
 
             // Stockfish's reduction, in 1024ths of a ply.
@@ -3088,12 +3109,10 @@ impl Searcher {
             let stat_score = if !lmr_adjust {
                 unsafe { &mut *ssp }.stat_score
             } else if capture {
-                // Stockfish reads the captured piece here, a pawn for en passant.
-                if m.flag() == FLAG_EP {
-                    (973 * PIECE_VALUE[PAWN] + 124 * self.capture_hist[pc][m.to()][PAWN | to_att << 3] as i32) / 128
-                } else {
-                    (973 * PIECE_VALUE[victim] + 124 * capt_hist) / 128
-                }
+                // Stockfish reads the captured piece here, a pawn for en passant,
+                // and the same capture-history entry as move ordering.
+                let captured = if m.flag() == FLAG_EP { PAWN } else { victim };
+                (973 * PIECE_VALUE[captured] + 124 * capt_hist) / 128
             } else {
                 (2236 * self.butterfly[pos.stm][m.from_to()] as i32
                     + 1160 * ld(unsafe { &(&*c1)[idx & 1023] })
@@ -3101,7 +3120,7 @@ impl Searcher {
                     / 1024
             };
             unsafe { &mut *ssp }.stat_score = stat_score;
-            unsafe { &mut *ssp }.cap_att = capture && to_att != 0;
+            unsafe { &mut *ssp }.cap_key = cap_key as u32;
             self.make(ply, m, gives_check);
             debug_assert_eq!(gives_check, self.pos[ply + 1].checkers != 0);
             let mut new_depth = new_depth_base + ext;
@@ -3321,11 +3340,9 @@ impl Searcher {
                     hist_update_at(&self.hist.pawn_hist[i], scaled * 329 / 8192, PAWN_HIST_LIMIT);
                 }
             } else if prev.cont != NO_CONT {
-                // A capture: credit it in the capture history.
-                let before = &self.pos[ply - 1];
-                let to = prev.mv.to();
-                let captured = if prev.mv.flag() == FLAG_EP { PAWN } else { piece_type(before.board[to]) };
-                hist_update(&mut self.capture_hist[pos.board[to] as usize][to][captured | (prev.cap_att as usize) << 3], 847, CAPTURE_HIST_LIMIT);
+                // A capture: credit it in the capture history, under the entry
+                // taken before the move (Stockfish a37ad9c).
+                hist_update(cap_entry_mut(&mut self.capture_hist, prev.cap_key as usize), 847, CAPTURE_HIST_LIMIT);
             }
         }
         if pv_node {
@@ -3589,7 +3606,6 @@ impl Searcher {
         let mut tot_changes = 0.0f64;
         let mut tm_trace = String::new();
         self.search_again = 0;
-        self.fail_high_recovery = 0;
 
         for depth in 1..=max_depth {
             // Lazy SMP depth skipping: spread helper threads across depths instead
@@ -3633,9 +3649,6 @@ impl Searcher {
                 let mut beta = (avg as i64 + delta as i64).min(INF as i64) as i32;
                 let mut fail_highs = 0;
                 let mut failed_high: Option<(Move, Move)> = None;
-                if pv_idx == 0 {
-                    self.fail_high_recovery = (self.fail_high_recovery - 2).max(0);
-                }
                 let score = loop {
                     for rs in &mut self.root_stats {
                         if !self.root_excluded.contains(&rs.mv) {
@@ -3643,7 +3656,7 @@ impl Searcher {
                         }
                     }
                     let adjusted =
-                        (depth - fail_highs - self.fail_high_recovery - 3 * (self.search_again + 1) / 4).max(1);
+                        (depth - fail_highs - 3 * (self.search_again + 1) / 4).max(1);
                     let s = self.search::<true>(0, alpha, beta, adjusted, false);
                     if self.stopped {
                         break s;
@@ -3684,9 +3697,6 @@ impl Searcher {
                     }
                     delta += 49 * delta / 128;
                 };
-                if fail_highs > 0 && pv_idx == 0 {
-                    self.fail_high_recovery = (fail_highs + 1) / 2 + 2;
-                }
                 if self.stopped {
                     // A move that was fully searched at this depth and beat the previous
                     // best is still worth playing, even though the iteration was cut short.
