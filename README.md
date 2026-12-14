@@ -732,6 +732,44 @@ better or worse:
 python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurrency 4 --elo0 0 --elo1 5
 ```
 
+`tools/fleet.py` plays the same kind of match on several machines at once. A
+hub runs all the time on a machine the others can reach (a VPS); each machine
+that plays runs a worker, which connects out to the hub, so machines behind a
+home router need no address of their own. A worker builds both commits itself
+(the machines may differ in operating system and CPU) and needs only Python
+with python-chess, a Rust toolchain and SSH access to the hub's machine. On the
+hub's machine, which needs `tools/fleet.py`, `tools/sprt.py` and python-chess
+but no copy of the repository:
+
+```bash
+python3 -I tools/fleet.py hub
+```
+
+On each machine that plays, left running:
+
+```bash
+python3 -I tools/fleet.py work --via me@vps --concurrency 8
+```
+
+And in the repository, to test a branch against another (the commits need not
+be pushed anywhere; their source is sent to the hub):
+
+```bash
+python3 -I tools/fleet.py submit --via me@vps --new my-branch --base main
+```
+
+The hub makes up a token on its first start and prints it; with `--via` the
+other commands read it from the hub's machine themselves (or pass `--token`).
+`--via` reaches the hub through an SSH tunnel, so the hub can stay on
+127.0.0.1: a worker runs the source it is handed, and the hub's port should
+not be open to the internet. Tests queue and run one at a time; `status` shows
+the queue and the last results, and `stop ID` ends a test. To compare two
+networks, give the same commit twice and `--new-option EvalFile=@new.esprnet`:
+a value starting with `@` is a file sent on to the workers. `--ref-nps` scales
+the time control to each machine's speed. Workers can be stopped and started
+while a test runs. `python3 -I tools/fleet.py --help` has the rest. The
+openings are `tools/openings.txt` unless `--openings` names another file.
+
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
 Each kind of network has its own profile of values: `BUCKETED` holds the values

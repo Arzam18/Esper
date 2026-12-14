@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""A/B matches between two Esper commits, played on several machines at once.
+
+Three parts, all in this file:
+
+    hub     runs all the time on one machine every other can reach (a VPS). It
+            queues tests, hands out opening pairs, collects results and applies
+            the same stopping rule as tools/sprt.py (whose game playing and
+            statistics this script uses). It needs no copy of the repository.
+    work    runs on every machine that should play. It asks the hub for work,
+            builds both commits itself (so the machines may differ in operating
+            system and CPU) and plays. It serves one test after another.
+    submit  run in the repository to start a test: it sends the hub the source
+            of both commits and any files they need, then shows the progress.
+
+Only the hub is connected to; machines behind a home router need no address of
+their own. The hub listens on 127.0.0.1 unless told otherwise, and `--via` makes
+`work`, `submit`, `status` and `stop` reach it through an SSH tunnel:
+
+    vps$    python3 -I tools/fleet.py hub
+    any$    python3 -I tools/fleet.py work --via me@vps --concurrency 8
+    mac$    python3 -I tools/fleet.py submit --via me@vps --new my-branch --base main
+
+The hub needs only this file, sprt.py and python-chess. It makes up a token on
+its first start, prints it and keeps it in its --dir. With --via the other
+commands read it from there over SSH; with --hub URL give it as --token or as
+FLEET_TOKEN in the environment. `--new` and `--base` are anything git can name; the commits
+need not be pushed anywhere. To compare two networks on one commit, give the
+same commit twice and a file for one side: a value that starts with @ is a file
+on the submitting machine, sent on to the workers:
+
+    submit ... --new main --base main --nodes 100000 \
+        --new-option EvalFile=@wdl25.esprnet --base-option EvalFile=@wdl75.esprnet
+
+More:
+
+* tests wait in a queue and run one at a time, oldest first. `status` shows
+  the queue and the last results, `stop ID` ends one. Ctrl-C in `submit` only
+  stops watching: the test carries on;
+* the hub keeps everything under --dir, saved after every pair, so it can be
+  restarted. Submitting an unfinished test again carries on with it (a higher
+  --max-games extends one that ran out of games);
+* a worker needs Python with python-chess and a Rust toolchain. It keeps what
+  it has built and downloaded under --cache, so only a new commit is built;
+* a pair a worker took and never reported (it was stopped, or lost its
+  connection) is given out again after --lease seconds, so workers can come
+  and go while a test runs;
+* with --ref-nps N a worker measures its speed with `bench` and scales the time
+  control by N over its nodes per second, so a slow machine plays a
+  proportionally longer clock. Without it every machine plays --tc as given.
+
+Safety: a worker builds and runs whatever source the hub hands it, and the
+token is all that stands between the hub and anyone who can connect to it. Keep
+the hub on 127.0.0.1 and use --via (or put it behind HTTPS); do not open its
+port to the internet over plain HTTP.
+
+Give a worker no more --concurrency than the machine has physical cores, and
+nothing else heavy to do: an engine starved of CPU loses on time.
+"""
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import os
+import platform
+import random
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+PORT = 8642
+HEX = re.compile(r"\A[0-9a-f]{40,64}\Z")
+# A file of the source larger than this travels by its content hash, not inside the source archive.
+BIG_FILE = 1 << 20
+
+
+def load_sprt():
+    """tools/sprt.py as a module (python3 -I leaves the script's folder off the path)."""
+    spec = importlib.util.spec_from_file_location("sprt", os.path.join(HERE, "sprt.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    h, m, sec = seconds // 3600, seconds // 60 % 60, seconds % 60
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+# -------------------------------------------------------------------------- hub
+
+class Run:
+    """One test on the hub: what is played, and the tally."""
+
+    def __init__(self, hub, spec, saved=None):
+        self.hub, self.spec, self.sprt = hub, spec, hub.sprt
+        self.id = spec["id"]
+        self.lower = math.log(spec["beta"] / (1 - spec["alpha"]))
+        self.upper = math.log((1 - spec["beta"]) / spec["alpha"])
+        saved = saved or {}
+        self.penta = saved.get("penta", [0] * 5)
+        self.wdl = saved.get("wdl", [0, 0, 0])
+        self.reasons = saved.get("reasons", {})
+        self.done = set(saved.get("done", []))
+        self.games_by = saved.get("games_by", {})
+        self.state = saved.get("state", "queued")  # queued, running, finished, stopped
+        self.verdict = saved.get("verdict")
+        self.created = saved.get("created", time.time())
+        self.ended = saved.get("ended")
+        self.seen = {}  # worker -> when it last asked
+        self.leases = {}  # pair -> when it was given out
+        self.next_pair = 0
+        self.started = None  # monotonic, when this hub process began playing it
+        self.games_at_start = 0
+
+    def save(self):
+        write_json(os.path.join(self.hub.dir, "tests", self.id + ".json"), {
+            "spec": self.spec, "penta": self.penta, "wdl": self.wdl, "reasons": self.reasons,
+            "done": sorted(self.done), "games_by": self.games_by, "state": self.state, "verdict": self.verdict,
+            "created": self.created, "ended": self.ended})
+
+    def title(self):
+        s = self.spec
+        how = f"{s['nodes']} nodes" if s["nodes"] else f"tc {s['tc']}"
+        return f"{self.id}  {s['names']['new']} vs {s['names']['base']}  {how}"
+
+    def describe(self):
+        """What a worker needs to know to play."""
+        s = self.spec
+        base_s, inc_s = (float(x) for x in s["tc"].split("+"))
+        return {"id": self.id, "commits": s["commits"], "embeds": s["embeds"], "options": s["options"],
+                "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"], "ref_nps": s["ref_nps"], "stopped": False}
+
+    def begin(self):
+        self.state = "running"
+        self.started = time.monotonic()
+        self.games_at_start = sum(self.wdl)
+        self.save()
+        print(f"starting {self.title()}", flush=True)
+
+    def end(self, state):
+        self.state, self.ended = state, time.time()
+        self.leases.clear()
+        self.save()
+        print(self.summary(), flush=True)
+
+    def line(self):
+        """One progress line."""
+        s, games = self.spec, sum(self.wdl)
+        line = f"games {games:5d}/{s['max_games']}  W {self.wdl[0]} D {self.wdl[1]} L {self.wdl[2]}"
+        if games:
+            elo, err = self.sprt.elo_estimate(self.penta)
+            l = self.sprt.llr(self.penta, s["elo0"], s["elo1"])
+            toward = f"{100 * l / self.upper:.0f}% to accept" if l >= 0 else f"{100 * l / self.lower:.0f}% to reject"
+            line += (f"  score {100 * (self.wdl[0] + 0.5 * self.wdl[1]) / games:.1f}%  elo {elo:+.1f} +/- {err:.1f}"
+                     f"  LLR {l:+.2f} [{self.lower:.2f}, {self.upper:.2f}] ({toward})  penta {self.penta}")
+        if self.state == "running" and self.started is not None:
+            elapsed, played = time.monotonic() - self.started, games - self.games_at_start
+            if played and elapsed > 0:
+                rate = played / elapsed
+                line += f"  {60 * rate:.1f} games/min, game limit in {clock(max(0, s['max_games'] - games) / rate)}"
+            now = time.monotonic()
+            live = sorted(n for n, t in self.seen.items() if now - t < 120)
+            line += f"  workers: {', '.join(live) if live else 'none'}"
+        return line
+
+    def summary(self):
+        s = self.spec
+        elo, err = self.sprt.elo_estimate(self.penta)
+        games = sum(self.wdl)
+        result = self.verdict or ("stopped by hand" if self.state == "stopped" else "inconclusive (game limit reached)")
+        out = [f"final {self.title()}",
+               f"  {games} games  W {self.wdl[0]} D {self.wdl[1]} L {self.wdl[2]}  penta {self.penta}  "
+               f"elo {elo:+.1f} +/- {err:.1f}  LLR {self.sprt.llr(self.penta, s['elo0'], s['elo1']):+.2f} "
+               f"[{self.lower:.2f}, {self.upper:.2f}]",
+               f"  result: {result}",
+               "  terminations: " + ", ".join(f"{k} {v}" for k, v in sorted(self.reasons.items(), key=lambda kv: -kv[1])),
+               "  games by worker: " + ", ".join(f"{n} {g}" for n, g in sorted(self.games_by.items()))]
+        forfeits = sum(v for k, v in self.reasons.items() if k.startswith("time forfeit"))
+        if forfeits:
+            out.append(f"  WARNING: {forfeits} games lost on time")
+        return "\n".join(out)
+
+    def take(self, worker):
+        """The next pair for a worker: {"pair", "fen"}, {"wait"} or {"stop"}."""
+        self.seen[worker] = now = time.monotonic()
+        if self.state != "running":
+            return {"stop": True}
+        expired = [i for i, t in self.leases.items() if now - t > self.spec["lease"]]
+        if expired:
+            i = min(expired)
+        elif sum(self.wdl) + 2 * len(self.leases) >= self.spec["max_games"]:
+            return {"wait": 5}  # the pairs in play will reach the game limit
+        else:
+            while self.next_pair in self.done or self.next_pair in self.leases:
+                self.next_pair += 1
+            i = self.next_pair
+        self.leases[i] = now
+        openings = self.spec["openings"]
+        return {"pair": i, "fen": openings[i % len(openings)]}
+
+    def report(self, worker, r):
+        """A finished pair: r = {"pair", "s1", "s2", "why1", "why2"} (scores for the new engine)."""
+        self.seen[worker] = time.monotonic()
+        i = int(r["pair"])
+        self.leases.pop(i, None)
+        if self.state != "running" or i in self.done:
+            return {"stop": self.state != "running"}
+        s1, s2 = float(r["s1"]), float(r["s2"])
+        if s1 not in (0.0, 0.5, 1.0) or s2 not in (0.0, 0.5, 1.0):
+            return {"stop": False}
+        self.done.add(i)
+        self.games_by[worker] = self.games_by.get(worker, 0) + 2
+        self.penta[int(round((s1 + s2) * 2))] += 1
+        for s in (s1, s2):
+            self.wdl[0 if s == 1 else 1 if s == 0.5 else 2] += 1
+        for why in (str(r.get("why1", "?"))[:80], str(r.get("why2", "?"))[:80]):
+            self.reasons[why] = self.reasons.get(why, 0) + 1
+        l = self.sprt.llr(self.penta, self.spec["elo0"], self.spec["elo1"])
+        if l >= self.upper:
+            self.verdict = "H1 accepted: the new build is stronger"
+        elif l <= self.lower:
+            self.verdict = "H0 accepted: no improvement shown"
+        if self.verdict or sum(self.wdl) >= self.spec["max_games"]:
+            self.end("finished")
+        else:
+            self.save()
+        return {"stop": self.state != "running"}
+
+
+class Hub:
+    def __init__(self, directory, sprt):
+        self.dir, self.sprt = directory, sprt
+        self.lock = threading.RLock()
+        for sub in ("tests", "blob", "src"):
+            os.makedirs(os.path.join(directory, sub), exist_ok=True)
+        self.runs = {}
+        for name in sorted(os.listdir(os.path.join(directory, "tests"))):
+            if name.endswith(".json"):
+                with open(os.path.join(directory, "tests", name)) as f:
+                    saved = json.load(f)
+                run = Run(self, saved["spec"], saved)
+                if run.state == "running":  # the hub was restarted in the middle of it
+                    run.state = "queued"
+                self.runs[run.id] = run
+
+    def file(self, kind, name):
+        return os.path.join(self.dir, kind, name + (".tar" if kind == "src" else ""))
+
+    def current(self):
+        """The test being played, starting the oldest queued one when there is none. Lock held."""
+        for run in self.runs.values():
+            if run.state == "running":
+                return run
+        queued = sorted((r for r in self.runs.values() if r.state == "queued"), key=lambda r: r.created)
+        if queued:
+            queued[0].begin()
+            return queued[0]
+        return None
+
+    def needed(self, spec):
+        """The files a spec refers to, as (kind, name)."""
+        out = {("src", sha) for sha in spec["commits"].values()}
+        out |= {("blob", d) for per in spec["embeds"].values() for d in per.values()}
+        out |= {("blob", v["file"]) for o in spec["options"].values() for v in o.values() if isinstance(v, dict)}
+        return sorted(out)
+
+    def submit(self, spec):
+        for key in ("id", "commits", "embeds", "options", "names", "tc", "nodes", "elo0", "elo1", "alpha", "beta",
+                    "max_games", "openings", "ref_nps", "lease"):
+            if key not in spec:
+                return {"error": f"the test lacks {key}"}
+        if not HEX.match(spec["id"] + "0" * 24) or not spec["openings"]:
+            return {"error": "malformed test"}
+        missing = [f"{k}/{n}" for k, n in self.needed(spec) if not HEX.match(n) or not os.path.exists(self.file(k, n))]
+        if missing:
+            return {"error": "files not uploaded: " + ", ".join(missing)}
+        with self.lock:
+            run = self.runs.get(spec["id"])
+            if run is None:
+                run = self.runs[spec["id"]] = Run(self, spec)
+                note = "queued"
+            elif run.state in ("queued", "running"):
+                run.spec["max_games"] = spec["max_games"]
+                note = "already " + run.state
+            elif run.verdict:
+                return {"id": run.id, "note": "already decided", "summary": run.summary()}
+            elif sum(run.wdl) >= spec["max_games"]:
+                return {"id": run.id, "note": "already played to that game limit", "summary": run.summary()}
+            else:  # stopped by hand, or out of games and now given more
+                run.spec["max_games"] = spec["max_games"]
+                run.state, run.ended, run.created = "queued", None, time.time()
+                note = f"carrying on after {sum(run.wdl)} games"
+            run.save()
+            self.current()
+            return {"id": run.id, "note": note}
+
+    def status(self, run_id=None):
+        with self.lock:
+            self.current()
+            if run_id:
+                run = self.runs.get(run_id)
+                if run is None:
+                    return {"error": "no such test"}
+                return {"id": run.id, "state": run.state, "line": run.line(),
+                        "summary": run.summary() if run.state in ("finished", "stopped") else None}
+            runs = sorted(self.runs.values(), key=lambda r: r.created)
+            return {"running": [f"{r.title()}\n    {r.line()}" for r in runs if r.state == "running"],
+                    "queued": [r.title() for r in runs if r.state == "queued"],
+                    "recent": [r.summary() for r in sorted((r for r in runs if r.ended), key=lambda r: r.ended)[-5:]]}
+
+    def stop(self, run_id):
+        with self.lock:
+            run = self.runs.get(run_id)
+            if run is None:
+                matches = [r for r in self.runs.values() if r.id.startswith(run_id or "?")]
+                run = matches[0] if len(matches) == 1 else None
+            if run is None or run.state not in ("queued", "running"):
+                return {"error": "no such test waiting or running"}
+            run.end("stopped")
+            self.current()
+            return {"id": run.id, "note": "stopped"}
+
+
+def make_handler(hub, token):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body=b"", kind="application/json"):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            if secrets.compare_digest(self.headers.get("X-Token", ""), token):
+                return True
+            self.reply(403, {"error": "wrong token"})
+            return False
+
+        def stored(self):
+            """(kind, name) when the path names a stored file, else None."""
+            parts = self.path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] in ("src", "blob") and HEX.match(parts[1]):
+                return parts[0], parts[1]
+            return None
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            parts = self.path.strip("/").split("/")
+            where = self.stored()
+            if parts == ["test"]:
+                with hub.lock:
+                    run = hub.current()
+                    self.reply(200, run.describe() if run else {"id": None, "stopped": True})
+            elif parts[0] == "status" and len(parts) <= 2:
+                self.reply(200, hub.status(parts[1] if len(parts) == 2 else None))
+            elif where and os.path.exists(hub.file(*where)):
+                path = hub.file(*where)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(os.path.getsize(path)))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+            else:
+                self.reply(404, {"error": "not found"})
+
+        def do_PUT(self):
+            if not self.allowed():
+                return
+            where, left = self.stored(), int(self.headers.get("Content-Length", 0))
+            if not where:
+                self.rfile.read(left)
+                return self.reply(404, {"error": "not found"})
+            path = hub.file(*where)
+            tmp, digest = f"{path}.{threading.get_ident()}.tmp", hashlib.sha256()
+            with open(tmp, "wb") as f:
+                while left:
+                    block = self.rfile.read(min(left, 1 << 20))
+                    if not block:
+                        break
+                    f.write(block)
+                    digest.update(block)
+                    left -= len(block)
+            if left or (where[0] == "blob" and digest.hexdigest() != where[1]):
+                os.remove(tmp)
+                return self.reply(400, {"error": "upload cut short or damaged"})
+            os.replace(tmp, path)
+            self.reply(200, {"ok": True})
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")
+                if self.path == "/have":
+                    self.reply(200, {"missing": [[k, n] for k, n in body["files"]
+                                                 if not (k in ("src", "blob") and HEX.match(n)
+                                                         and os.path.exists(hub.file(k, n)))]})
+                elif self.path == "/submit":
+                    self.reply(200, hub.submit(body["spec"]))
+                elif self.path == "/stop":
+                    self.reply(200, hub.stop(str(body.get("id", ""))))
+                elif self.path in ("/task", "/result"):
+                    worker = str(body.get("worker", "?"))[:64]
+                    with hub.lock:
+                        run = hub.runs.get(body.get("test"))
+                        if run is None or run.state != "running":
+                            self.reply(200, {"stop": True})
+                        elif self.path == "/task":
+                            self.reply(200, run.take(worker))
+                        else:
+                            answer = run.report(worker, body)
+                            hub.current()  # start the next test if that ended this one
+                            self.reply(200, answer)
+                else:
+                    self.reply(404, {"error": "not found"})
+            except (ValueError, KeyError, TypeError) as e:
+                self.reply(400, {"error": repr(e)})
+
+    return Handler
+
+
+def hub_main(args):
+    directory = os.path.abspath(os.path.expanduser(args.dir))
+    hub = Hub(directory, load_sprt())
+    # The token is made up on the first start and kept beside the tests, readable by this user only.
+    token_file = os.path.join(directory, "token")
+    token = args.token or os.environ.get("FLEET_TOKEN")
+    if not token and os.path.exists(token_file):
+        with open(token_file) as f:
+            token = f.read().strip()
+    if not token:
+        token = secrets.token_urlsafe(24)
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(token + "\n")
+    print(f"token: {token}\n(kept in {token_file}; with --via the other commands read it from there themselves)",
+          flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, token))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"hub listening on {args.host}:{args.port}, data in {directory}, {len(hub.runs)} tests on record", flush=True)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: reachable beyond this machine over plain HTTP; anyone who learns the token can make "
+              "the workers run their code. Prefer 127.0.0.1 with --via.", file=sys.stderr, flush=True)
+    try:
+        while True:
+            time.sleep(args.report)
+            with hub.lock:
+                run = hub.current()
+                if run:
+                    print(f"[{time.strftime('%H:%M')}] {run.id[:8]} {run.line()}", flush=True)
+    except KeyboardInterrupt:
+        print("\nhub stopped; tests carry on when it is started again", flush=True)
+
+
+# ---------------------------------------------------------------------- clients
+
+class Tunnel:
+    """An SSH tunnel to the hub's port on its own machine, restarted when it drops."""
+
+    def __init__(self, via, port):
+        self.via, self.port, self.proc = via, port, None
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.local = s.getsockname()[1]
+        self.ensure()
+
+    def ensure(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen(
+            ["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "BatchMode=yes",
+             "-L", f"127.0.0.1:{self.local}:127.0.0.1:{self.port}", self.via],
+            stdin=subprocess.DEVNULL)
+        for _ in range(100):  # until the forwarded port answers
+            if self.proc.poll() is not None:
+                return
+            try:
+                socket.create_connection(("127.0.0.1", self.local), timeout=0.3).close()
+                return
+            except OSError:
+                time.sleep(0.2)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+
+class Link:
+    def __init__(self, args):
+        self.token = args.token or os.environ.get("FLEET_TOKEN")
+        if not self.token and args.via:
+            # Whoever can log in to the hub's machine may read its token there.
+            got = subprocess.run(["ssh", "-o", "BatchMode=yes", args.via, f"cat {args.hub_dir}/token"],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            self.token = got.stdout.strip()
+            if not self.token:
+                sys.exit(f"could not read the hub's token from {args.via}:{args.hub_dir}/token "
+                         f"({got.stderr.strip() or 'empty'}); start the hub first, or give --token")
+        if not self.token:
+            sys.exit("give --token (or set FLEET_TOKEN): the one the hub printed when it started")
+        self.name = getattr(args, "name", None) or platform.node() or "client"
+        self.tunnel = None
+        if args.via:
+            if not shutil.which("ssh"):
+                sys.exit("--via needs the ssh command")
+            self.tunnel = Tunnel(args.via, args.port)
+            self.server = f"http://127.0.0.1:{self.tunnel.local}"
+        elif args.hub:
+            self.server = args.hub.rstrip("/")
+        else:
+            sys.exit("say where the hub is: --via USER@HOST (through SSH) or --hub http://HOST:PORT")
+
+    def open(self, path, body=None, timeout=60, method=None, data=None):
+        if self.tunnel:
+            self.tunnel.ensure()
+        req = urllib.request.Request(self.server + path, headers={"X-Token": self.token}, method=method)
+        if body is not None:
+            req.data = json.dumps(dict(body, worker=self.name)).encode()
+            req.add_header("Content-Type", "application/json")
+        if data is not None:
+            req.data = data
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def json(self, path, body=None):
+        try:
+            with self.open(path, body) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                sys.exit("the hub refused the token")
+            raise
+
+    def download(self, path, dest):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = f"{dest}.{os.getpid()}.tmp"
+        with self.open(path, timeout=900) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        os.replace(tmp, dest)
+
+    def upload(self, path, source):
+        """Send a file, or bytes, with PUT."""
+        if isinstance(source, bytes):
+            with self.open(path, timeout=900, method="PUT", data=source) as r:
+                return json.load(r)
+        with open(source, "rb") as f:
+            req = urllib.request.Request(self.server + path, data=f, method="PUT", headers={
+                "X-Token": self.token, "Content-Length": str(os.path.getsize(source))})
+            with urllib.request.urlopen(req, timeout=3600) as r:
+                return json.load(r)
+
+    def close(self):
+        if self.tunnel:
+            self.tunnel.close()
+
+
+def add_hub_args(p):
+    p.add_argument("--via", metavar="USER@HOST", help="reach the hub through an SSH tunnel to this machine")
+    p.add_argument("--hub", metavar="URL", help="or connect straight to it, as http://HOST:PORT")
+    p.add_argument("--port", type=int, default=PORT, help=f"the hub's port, with --via (default {PORT})")
+    p.add_argument("--token", help="the hub's token (default: FLEET_TOKEN, or read over SSH with --via)")
+    p.add_argument("--hub-dir", default="~/.esper-fleet", help="the hub's --dir on its machine, for reading the token")
+
+
+# ----------------------------------------------------------------------- submit
+
+LFS_POINTER = re.compile(rb"\Aversion https://git-lfs[^\n]*\noid sha256:([0-9a-f]{64})\nsize (\d+)\n")
+
+
+def git(*args, binary=False, check=True):
+    out = subprocess.run(["git", "-C", REPO, *args], capture_output=True)
+    if out.returncode:
+        if not check:
+            return None
+        sys.exit(f"git {' '.join(args)}: {out.stderr.decode(errors='replace').strip()}")
+    return out.stdout if binary else out.stdout.decode().strip()
+
+
+def lfs_object(oid, sha, path_in_repo):
+    """Where Git LFS keeps the file with this content, fetching it if need be."""
+    store = os.path.join(git("rev-parse", "--git-common-dir"), "lfs", "objects", oid[:2], oid[2:4], oid)
+    if not os.path.isabs(store):
+        store = os.path.join(REPO, store)
+    if not os.path.exists(store):
+        subprocess.run(["git", "-C", REPO, "lfs", "fetch", "origin", sha, "--include", path_in_repo],
+                       capture_output=True)
+    if not os.path.exists(store):
+        sys.exit(f"{path_in_repo} at {sha[:10]}: its Git LFS content ({oid[:12]}) is not in this clone; "
+                 "run `git lfs fetch --all`")
+    return store
+
+
+def source_of(sha, embed, files):
+    """A commit's source as a small tar, and {path: content hash} of what was left out of it.
+
+    Git LFS files stay the pointers they are in git; those the build embeds
+    (`embed`) are sent by content instead. So is any other large file, such as
+    the opening book: sent by content it is uploaded, and downloaded by each
+    worker, once and not with every commit.
+    """
+    raw = git("-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+              "archive", "--format=tar", sha, binary=True)
+    out, embeds = io.BytesIO(), {}
+    with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(fileobj=out, mode="w") as dst:
+        for member in src:
+            if not member.isfile():
+                dst.addfile(member)
+                continue
+            data = src.extractfile(member).read()
+            pointer = LFS_POINTER.match(data)
+            if pointer and member.name in embed:
+                oid = pointer.group(1).decode()
+                files[("blob", oid)] = lfs_object(oid, sha, member.name)
+                embeds[member.name] = oid
+            elif len(data) > BIG_FILE and not pointer:
+                digest = hashlib.sha256(data).hexdigest()
+                files[("blob", digest)] = data
+                embeds[member.name] = digest
+            else:
+                dst.addfile(member, io.BytesIO(data))
+    return out.getvalue(), embeds
+
+
+def make_spec(args):
+    """The test as the hub stores it, and the local files it refers to: {(kind, name): path or bytes}."""
+    if "+" not in args.tc:
+        sys.exit("--tc is base+increment, as in 8+0.08")
+    files, commits, embeds = {}, {}, {}
+    for side in ("new", "base"):
+        sha = git("rev-parse", "--verify", f"{getattr(args, side)}^{{commit}}")
+        commits[side] = sha
+        if sha in embeds:
+            continue
+        files[("src", sha)], embeds[sha] = source_of(sha, args.embed or ["next.esprnet"], files)
+
+    def opts(extra):
+        o = {"Threads": 1, "Hash": 16}
+        for kv in args.option + extra:
+            if "=" not in kv:
+                sys.exit(f"option {kv!r}: expected NAME=VALUE")
+            k, v = kv.split("=", 1)
+            if v.startswith("@"):
+                path = os.path.abspath(os.path.expanduser(v[1:]))
+                if not os.path.isfile(path):
+                    sys.exit(f"option {k}: no file {path}")
+                digest = sha256_file(path)
+                files[("blob", digest)] = path
+                v = {"file": digest, "name": os.path.basename(path)}
+            o[k] = v
+        return o
+
+    options = {"new": opts(args.new_option), "base": opts(args.base_option)}
+    if commits["new"] == commits["base"] and options["new"] == options["base"]:
+        sys.exit("new and base are the same commit with the same options: nothing to compare")
+    path = args.openings or os.path.join(HERE, "openings.txt")
+    if not os.path.exists(path):
+        sys.exit(f"no openings file {path}: give --openings FILE (one FEN per line; "
+                 "tools/sprt.py --save-openings writes one)")
+    with open(path) as f:
+        openings = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    random.Random(args.seed).shuffle(openings)
+
+    def label(side):
+        extra = {k: (v["name"] if isinstance(v, dict) else v) for k, v in options[side].items()
+                 if k not in ("Threads", "Hash")}
+        return f"{getattr(args, side)}@{commits[side][:8]}" + (f" {extra}" if extra else "")
+
+    signature = {"commits": commits, "embeds": embeds, "options": options, "tc": args.tc, "nodes": args.nodes,
+                 "elo0": args.elo0, "elo1": args.elo1, "alpha": args.alpha, "beta": args.beta,
+                 "openings": openings, "ref_nps": args.ref_nps}
+    test_id = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
+    spec = dict(signature, id=test_id, names={"new": label("new"), "base": label("base")},
+                max_games=args.max_games, lease=args.lease)
+    return spec, files
+
+
+def follow(link, test_id, every):
+    """Print the test's progress until it ends. Ctrl-C stops watching, not the test."""
+    started, last = time.monotonic(), None
+    try:
+        while True:
+            try:
+                s = link.json(f"/status/{test_id}")
+            except (OSError, ValueError):
+                print("(the hub is not answering; still trying)", flush=True)
+                time.sleep(every)
+                continue
+            if s.get("summary"):
+                print("\n" + s["summary"], flush=True)
+                return
+            line = f"{s['state']}  {s['line']}" if s["state"] == "running" else "waiting in the queue"
+            if line != last or s["state"] == "running":
+                print(f"[{clock(time.monotonic() - started)}] {line}", flush=True)
+                last = line
+            time.sleep(every)
+    except KeyboardInterrupt:
+        print(f"\nno longer watching; the test carries on. See it with `status`, end it with `stop {test_id}`.")
+
+
+def submit_main(args):
+    spec, files = make_spec(args)
+    link = Link(args)
+    try:
+        missing = link.json("/have", {"files": [list(k) for k in files]})["missing"]
+        for kind, name in missing:
+            source = files[(kind, name)]
+            size = len(source) if isinstance(source, bytes) else os.path.getsize(source)
+            print(f"uploading {kind} {name[:12]} ({size / 1e6:.1f} MB)...", flush=True)
+            link.upload(f"/{kind}/{name}", source)
+        answer = link.json("/submit", {"spec": spec})
+        if answer.get("error"):
+            sys.exit("the hub refused the test: " + answer["error"])
+        s = spec
+        how = "nodes %d" % s["nodes"] if s["nodes"] else "tc " + s["tc"]
+        print(f"test {answer['id']}: {answer['note']}\n  new  {s['names']['new']}\n  base {s['names']['base']}\n  "
+              f"{how}, {len(s['openings'])} openings, "
+              f"SPRT elo0={s['elo0']} elo1={s['elo1']} alpha={s['alpha']} beta={s['beta']}, "
+              f"at most {s['max_games']} games", flush=True)
+        if answer.get("summary"):
+            print(answer["summary"])
+        elif not args.no_follow:
+            follow(link, answer["id"], args.report)
+    finally:
+        link.close()
+
+
+def status_main(args):
+    link = Link(args)
+    try:
+        if args.id:
+            follow(link, args.id, args.report)
+            return
+        s = link.json("/status")
+        print("running:" if s["running"] else "running: nothing")
+        for line in s["running"]:
+            print("  " + line)
+        print(f"queued: {len(s['queued'])}")
+        for line in s["queued"]:
+            print("  " + line)
+        if s["recent"]:
+            print("last results:")
+            for block in s["recent"]:
+                print(block)
+    finally:
+        link.close()
+
+
+def stop_main(args):
+    link = Link(args)
+    try:
+        answer = link.json("/stop", {"id": args.id})
+        print(answer.get("error") or f"test {answer['id']} {answer['note']}")
+    finally:
+        link.close()
+
+
+# ----------------------------------------------------------------------- worker
+
+def exe_name():
+    return "esper.exe" if os.name == "nt" else "esper"
+
+
+def blob(link, cache, digest):
+    """A file by content hash, downloaded once."""
+    path = os.path.join(cache, "blob", digest)
+    if not os.path.exists(path):
+        print(f"downloading {digest[:12]}...", flush=True)
+        link.download(f"/blob/{digest}", path)
+        if sha256_file(path) != digest:
+            os.remove(path)
+            raise RuntimeError(f"download of {digest[:12]} is damaged")
+    return path
+
+
+def build(link, cache, sha, embeds):
+    """The engine of one commit, built once."""
+    out = os.path.join(cache, "bin", sha, exe_name())
+    if os.path.exists(out):
+        return out
+    src = os.path.join(cache, "src", sha)
+    shutil.rmtree(src, ignore_errors=True)
+    os.makedirs(src)
+    print(f"building {sha[:10]}...", flush=True)
+    with link.open(f"/src/{sha}", timeout=900) as r:
+        data = r.read()
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        try:
+            tar.extractall(src, filter="data")
+        except TypeError:  # Python before 3.12
+            tar.extractall(src)
+    for path, digest in embeds.items():
+        dest = os.path.join(src, *path.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(blob(link, cache, digest), dest)
+    # One target folder for every commit: the dependencies are compiled once.
+    target = os.path.join(cache, "target")
+    env = dict(os.environ, CARGO_TARGET_DIR=target)
+    t0 = time.monotonic()
+    done = subprocess.run(["cargo", "build", "--release"], cwd=src, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"cargo build of {sha[:10]} failed:\n{done.stderr[-3000:]}")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.copy2(os.path.join(target, "release", exe_name()), out + ".tmp")
+    os.replace(out + ".tmp", out)
+    shutil.rmtree(src, ignore_errors=True)
+    print(f"built {sha[:10]} in {time.monotonic() - t0:.0f} s", flush=True)
+    return out
+
+
+def bench_nps(engine):
+    """Nodes per second of the engine's own `bench`, best of two."""
+    best = 0
+    for _ in range(2):
+        out = subprocess.run([engine], input="bench\nquit\n", capture_output=True, text=True, timeout=600).stdout
+        m = re.search(r"NPS:\s*(\d+)", out)
+        if m:
+            best = max(best, int(m.group(1)))
+    return best
+
+
+def play_test(link, cache, test, concurrency, sprt):
+    """Play pairs of one test until the hub says stop. True if it ended, False if the hub went away."""
+    engines = {side: build(link, cache, test["commits"][side], test["embeds"][test["commits"][side]])
+               for side in ("new", "base")}
+    options = {}
+    for side in ("new", "base"):
+        options[side] = {k: (blob(link, cache, v["file"]) if isinstance(v, dict) else v)
+                         for k, v in test["options"][side].items()}
+    base_s, inc_s, nodes = test["base_s"], test["inc_s"], test["nodes"]
+    if test.get("ref_nps") and not nodes:
+        nps = bench_nps(engines["base"])
+        if nps:
+            factor = min(max(test["ref_nps"] / nps, 0.25), 8.0)
+            base_s, inc_s = base_s * factor, inc_s * factor
+            print(f"bench {nps} nps: time control scaled by {factor:.2f} to {base_s:.2f}+{inc_s:.3f}", flush=True)
+    what = f"{nodes} nodes a move" if nodes else f"{base_s:g}+{inc_s:g}"
+    print(f"test {test['id']}: playing {what} on {concurrency} threads", flush=True)
+    over, gone, played = threading.Event(), threading.Event(), [0]
+
+    def ask(path, body):
+        """Post, riding out a short outage; None once the hub has been gone for minutes."""
+        for attempt in range(8):
+            if over.is_set():
+                return None
+            try:
+                with link.open(path, dict(body, test=test["id"])) as r:
+                    return json.load(r)
+            except (OSError, ValueError):
+                time.sleep(5 * (attempt + 1))
+        gone.set()
+        return None
+
+    def thread():
+        new, base = sprt.Player(engines["new"], options["new"]), sprt.Player(engines["base"], options["base"])
+        new.start()
+        base.start()
+        try:
+            while not over.is_set():
+                task = ask("/task", {})
+                if task is None or task.get("stop"):
+                    over.set()
+                    return
+                if "wait" in task:
+                    time.sleep(task["wait"])
+                    continue
+                r1, why1 = sprt.play_game(task["fen"], new, base, base_s, inc_s, nodes=nodes)
+                r2, why2 = sprt.play_game(task["fen"], base, new, base_s, inc_s, nodes=nodes)
+                if why1.startswith(("time forfeit", "engine error", "illegal")):
+                    why1 += " (new)" if r1 == 0.0 else " (base)"
+                if why2.startswith(("time forfeit", "engine error", "illegal")):
+                    why2 += " (new)" if r2 == 1.0 else " (base)"
+                answer = ask("/result", {"pair": task["pair"], "s1": r1, "s2": 1.0 - r2, "why1": why1, "why2": why2})
+                played[0] += 2
+                if answer is None or answer.get("stop"):
+                    over.set()
+        finally:
+            new.quit()
+            base.quit()
+
+    threads = [threading.Thread(target=thread, daemon=True) for _ in range(concurrency)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(f"test {test['id']}: {'hub lost' if gone.is_set() else 'over'}, about {played[0]} games played here",
+          flush=True)
+    return not gone.is_set()
+
+
+def work_main(args):
+    sprt = load_sprt()
+    if not shutil.which("cargo"):
+        sys.exit("cargo is not on the PATH: a worker builds the engine, so it needs a Rust toolchain")
+    cache = os.path.abspath(os.path.expanduser(args.cache))
+    os.makedirs(cache, exist_ok=True)
+    link = Link(args)
+    print(f"worker {link.name}: {args.concurrency} threads, cache {cache}, hub {args.via or args.hub}", flush=True)
+    failed, waiting = None, False
+    try:
+        while True:
+            try:
+                test = link.json("/test")
+            except (OSError, ValueError):
+                test = None
+            if test is None or test["stopped"] or test["id"] == failed:
+                if not waiting:
+                    print("waiting for a test...", flush=True)
+                    waiting = True
+                time.sleep(10)
+                continue
+            waiting = False
+            try:
+                play_test(link, cache, test, args.concurrency, sprt)
+            except Exception as e:  # a failed build or download: say so, and leave this test alone
+                print(f"test {test['id']}: {e}", file=sys.stderr, flush=True)
+                failed = test["id"]
+    except KeyboardInterrupt:
+        print("\nworker stopped", flush=True)
+    finally:
+        for e in list(sprt.ENGINES):
+            try:
+                e.quit()
+            except Exception:
+                pass
+        link.close()
+
+
+# ------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    h = sub.add_parser("hub", help="queue tests and coordinate the workers (runs all the time)")
+    h.add_argument("--dir", default=os.path.join("~", ".esper-fleet"), help="where tests and files are kept")
+    h.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: reach it with --via)")
+    h.add_argument("--port", type=int, default=PORT)
+    h.add_argument("--token", help="shared secret (default: one made up on the first start and kept in --dir)")
+    h.add_argument("--report", type=float, default=300.0, help="seconds between progress lines (default 300)")
+
+    s = sub.add_parser("submit", help="start a test between two commits of this repository")
+    add_hub_args(s)
+    s.add_argument("--new", required=True, help="commit under test (branch, tag or hash)")
+    s.add_argument("--base", required=True, help="reference commit")
+    s.add_argument("--tc", default="8+0.08", help="base+increment in seconds (default 8+0.08)")
+    s.add_argument("--nodes", type=int, help="search this many nodes per move instead of using a clock")
+    s.add_argument("--elo0", type=float, default=0.0)
+    s.add_argument("--elo1", type=float, default=5.0)
+    s.add_argument("--alpha", type=float, default=0.05)
+    s.add_argument("--beta", type=float, default=0.05)
+    s.add_argument("--max-games", type=int, default=40000)
+    s.add_argument("--openings", help="file with one FEN per line (default tools/openings.txt)")
+    s.add_argument("--seed", type=int, default=1)
+    s.add_argument("--option", action="append", default=[], help="NAME=VALUE for both engines (@FILE sends a file)")
+    s.add_argument("--new-option", action="append", default=[], help="NAME=VALUE for the new engine")
+    s.add_argument("--base-option", action="append", default=[], help="NAME=VALUE for the base engine")
+    s.add_argument("--embed", action="append", help="Git LFS file the build embeds (default next.esprnet)")
+    s.add_argument("--ref-nps", type=int, help="scale each worker's time control by this over its bench nps")
+    s.add_argument("--lease", type=float, default=900.0, help="seconds before an unreported pair is given out again")
+    s.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")
+    s.add_argument("--no-follow", action="store_true", help="queue the test and return")
+
+    w = sub.add_parser("work", help="play games for the hub (runs all the time)")
+    add_hub_args(w)
+    w.add_argument("--concurrency", type=int, default=max(1, (os.cpu_count() or 2) // 2),
+                   help="games at once (default half the logical CPUs)")
+    w.add_argument("--name", default=platform.node() or "worker", help="how this worker is listed")
+    w.add_argument("--cache", default=os.path.join("~", ".cache", "esper-fleet"), help="builds and downloads")
+
+    t = sub.add_parser("status", help="show the queue and the last results, or follow one test")
+    add_hub_args(t)
+    t.add_argument("id", nargs="?", help="follow this test")
+    t.add_argument("--report", type=float, default=60.0)
+
+    x = sub.add_parser("stop", help="end a test that is running or queued")
+    add_hub_args(x)
+    x.add_argument("id", help="the test's id (or its first characters)")
+
+    args = ap.parse_args()
+    {"hub": hub_main, "submit": submit_main, "work": work_main, "status": status_main, "stop": stop_main}[
+        args.command](args)
+
+
+if __name__ == "__main__":
+    main()
