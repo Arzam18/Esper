@@ -13,7 +13,7 @@ interrupted and resumed.
         --pairs 8 --concurrency 8 --movetime 0.1
 
 --eval-file picks the network both sides play with, e.g. "<stockfish>" for
-Stockfish's network (read from nn-cffaa7088d7d.nnue). Each network has its own profile of parameter
+Stockfish's network (read from nn-f12a5c2e781c.nnue). Each network has its own profile of parameter
 values (src/tune.rs), and tuning starts from that profile's values.
 
 Requires python-chess.

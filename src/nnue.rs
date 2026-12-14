@@ -39,7 +39,7 @@ pub(crate) const MAX_THREATS: usize = 256;
 pub const DEFAULT_NET_NAME: &str = "next.esprnet";
 /// Stockfish's network. It is not embedded: `setoption name EvalFile value
 /// <stockfish>` reads it from the working directory or beside the executable.
-pub const STOCKFISH_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
+pub const STOCKFISH_NET_NAME: &str = "nn-f12a5c2e781c.nnue";
 
 #[cfg(feature = "embed")]
 static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/next.esprnet"));

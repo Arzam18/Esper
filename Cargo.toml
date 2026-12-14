@@ -13,7 +13,7 @@ embed-resource = "3"
 default = ["embed", "book"]
 # Embed the default network (next.esprnet) in the binary so the engine is a
 # single standalone file. Stockfish's network is never embedded: `EvalFile
-# <stockfish>` reads nn-cffaa7088d7d.nnue from the working directory or next to
+# <stockfish>` reads nn-f12a5c2e781c.nnue from the working directory or next to
 # the binary.
 embed = []
 # Embed the opening book (books/esper.bin). It is only used with OwnBook on.

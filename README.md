@@ -344,7 +344,7 @@ esper -t 4 bench
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
 | `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
-| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`next.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-cffaa7088d7d.nnue`, but Esper no longer uses one |
+| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`next.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-f12a5c2e781c.nnue`, but Esper no longer uses one |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -792,7 +792,7 @@ python3 -I tools/calibrate.py --esper target/release/esper --check "2400 2000 16
 GPL-3.0-or-later. The search follows
 [Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0) closely,
 and the network's threat and pawn-pair inputs and its material heads are
-modelled on Stockfish's networks. `nn-cffaa7088d7d.nnue`, still in the
+modelled on Stockfish's networks. `nn-f12a5c2e781c.nnue`, still in the
 repository for `EvalFile <stockfish>`, comes from the Stockfish project and is
 not part of the binary. `third_party/fathom` is MIT licensed (see the headers of
 its files).
