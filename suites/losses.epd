@@ -15,3 +15,9 @@ r4r1k/2q1n2p/3p4/p2bpPRQ/p1p5/2PnB2P/1PBN1P1K/R7 b - - bm Ng8; am Qd7; id "HURC5
 # Nc4 (now weight 0). Stockfish at depth 26: Nc4 -0.44, Ra8 -0.54, Qb6 about -1.31.
 # Esper without the book: Nc4 -0.41. Suites search directly, so this checks the search.
 2r1r1k1/2qbbppp/p2p1n2/np1Pp3/4P3/4NN1P/PPB2PP1/R1BQR1K1 b - - bm Nc4; am Qb6; id "J0Adu1Hy.31";
+#
+# 7tPQ0BtO (bullet 1+1, 2026-12-14, Esper 2.3.0 as Black vs Sacfirst-Thinklater): the
+# book's last move, 14...Ne5, came out of the embedded book at weight 5551 against 10000
+# for c5 (Ne5 now weight 0). Stockfish at depth 24: c5 -0.67, Ne5 -1.28. The Esper-scored
+# bookclean cache had Ne5 only 21 cp worse, under the 50 cp margin.
+2kr1b1r/pb1n1p2/1qp1pP2/1p4B1/2pP4/2N3P1/PP3PBP/R2Q1RK1 b - - bm c5; am Ne5; id "7tPQ0BtO.27";
