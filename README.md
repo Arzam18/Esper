@@ -763,7 +763,9 @@ other commands read it from the hub's machine themselves (or pass `--token`).
 `--via` reaches the hub through an SSH tunnel, so the hub can stay on
 127.0.0.1: a worker runs the source it is handed, and the hub's port should
 not be open to the internet. Tests queue and run one at a time; `status` shows
-the queue and the last results, and `stop ID` ends a test. To compare two
+the queue and the last results, `watch` is a live view of the running test
+(progress, Elo, the SPRT's LLR, and each worker's games a minute), and
+`stop ID` ends a test. To compare two
 networks, give the same commit twice and `--new-option EvalFile=@new.esprnet`:
 a value starting with `@` is a file sent on to the workers. A worker builds each engine for its own CPU and with
 profile-guided optimisation, as `tools/pgo.sh` does (it falls back to a build

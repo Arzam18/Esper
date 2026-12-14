@@ -196,6 +196,20 @@ class Run:
             line += f"  workers: {', '.join(live) if live else 'none'}"
         return line
 
+    def data(self):
+        """The test's progress as numbers, for `watch`."""
+        s, games, now = self.spec, sum(self.wdl), time.monotonic()
+        d = {"id": self.id, "title": self.title(), "state": self.state, "games": games, "max_games": s["max_games"],
+             "wdl": self.wdl, "penta": self.penta, "lower": self.lower, "upper": self.upper,
+             "elo0": s["elo0"], "elo1": s["elo1"], "verdict": self.verdict, "in_play": 2 * len(self.leases),
+             "workers": [{"name": n, "games": self.games_by.get(n, 0),
+                          "ago": round(now - self.seen[n]) if n in self.seen else None}
+                         for n in sorted(set(self.games_by) | set(self.seen))]}
+        if games:
+            d["elo"], d["err"] = self.sprt.elo_estimate(self.penta)
+            d["llr"] = self.sprt.llr(self.penta, s["elo0"], s["elo1"])
+        return d
+
     def summary(self):
         s = self.spec
         elo, err = self.sprt.elo_estimate(self.penta)
@@ -334,10 +348,11 @@ class Hub:
                 run = self.runs.get(run_id)
                 if run is None:
                     return {"error": "no such test"}
-                return {"id": run.id, "state": run.state, "line": run.line(),
+                return {"id": run.id, "state": run.state, "line": run.line(), "data": run.data(),
                         "summary": run.summary() if run.state in ("finished", "stopped") else None}
             runs = sorted(self.runs.values(), key=lambda r: r.created)
-            return {"running": [f"{r.title()}\n    {r.line()}" for r in runs if r.state == "running"],
+            return {"ids": [r.id for r in runs if r.state == "running"],
+                    "running": [f"{r.title()}\n    {r.line()}" for r in runs if r.state == "running"],
                     "queued": [r.title() for r in runs if r.state == "queued"],
                     "recent": [r.summary() for r in sorted((r for r in runs if r.ended), key=lambda r: r.ended)[-5:]]}
 
@@ -787,6 +802,84 @@ def status_main(args):
         link.close()
 
 
+def bar(fraction, width, fill="#", rest="-"):
+    n = min(width, max(0, round(fraction * width)))
+    return fill * n + rest * (width - n)
+
+
+def watch_screen(d, rates, queued, width=48):
+    """The lines of the live view of one test."""
+    games, (w, dr, l) = d["games"], d["wdl"]
+    out = [d["title"], f"test {d['id']}  {d['state']}" + (f"  ({d['verdict']})" if d.get("verdict") else ""), "",
+           f"games  [{bar(games / max(1, d['max_games']), width)}] {games}/{d['max_games']}"
+           + (f"  (+{d['in_play']} in play)" if d["state"] == "running" and d["in_play"] else "")]
+    if games:
+        llr, lo, hi = d["llr"], d["lower"], d["upper"]
+        cells = ["-"] * width
+        cells[min(width - 1, max(0, round((0 - lo) / (hi - lo) * (width - 1))))] = "|"
+        cells[min(width - 1, max(0, round((llr - lo) / (hi - lo) * (width - 1))))] = "O"
+        toward = f"{100 * llr / hi:.0f}% to accept" if llr >= 0 else f"{100 * llr / lo:.0f}% to reject"
+        out += [f"LLR    [{''.join(cells)}] {llr:+.2f} in [{lo:.2f}, {hi:.2f}], {toward}",
+                "        " + f"reject (elo <= {d['elo0']:g})".ljust(width - 18) + f"accept (elo >= {d['elo1']:g})".rjust(18),
+                "",
+                f"elo    {d['elo']:+.1f} +/- {d['err']:.1f}     score {100 * (w + 0.5 * dr) / games:.1f}%",
+                f"W/D/L  {w} / {dr} / {l}     draws {100 * dr / games:.0f}%",
+                f"pairs  {d['penta']}  (0, 0.5, 1, 1.5, 2 points)"]
+    total = sum(rates.values())
+    out += ["", f"{'worker':<18}{'games':>8}{'share':>8}{'games/min':>11}  last seen"]
+    for x in d["workers"]:
+        ago = "-" if x["ago"] is None else ("now" if x["ago"] < 15 else f"{clock(x['ago'])} ago")
+        share = f"{100 * x['games'] / games:.0f}%" if games else "-"
+        rate = f"{rates[x['name']]:.0f}" if x["name"] in rates else "-"
+        out.append(f"{x['name'][:17]:<18}{x['games']:>8}{share:>8}{rate:>11}  {ago}")
+    if d["state"] == "running" and total > 0:
+        left = max(0, d["max_games"] - games)
+        out += ["", f"{total:.0f} games/min in all; the game limit is {clock(60 * left / total)} away"]
+    out += ["", f"queued behind it: {queued}" if queued else "nothing queued behind it"]
+    return out
+
+
+def watch_main(args):
+    """A live view of the running test (or of one test), redrawn in place until Ctrl-C."""
+    link, test_id, history, shown = Link(args), args.id, [], None
+    try:
+        while True:
+            try:
+                queued = 0
+                if not args.id:
+                    s = link.json("/status")
+                    queued = max(0, len(s["queued"]))
+                    if s.get("ids"):
+                        test_id = s["ids"][0]
+                if not test_id:
+                    lines = ["no test is running; waiting for one..."]
+                else:
+                    d = link.json(f"/status/{test_id}")
+                    if "error" in d:
+                        sys.exit(d["error"])
+                    d = d["data"]
+                    if shown != d["id"]:
+                        shown, history = d["id"], []
+                    # Games a minute of each worker, over the last minute and a half of this view.
+                    now = time.monotonic()
+                    history.append((now, {x["name"]: x["games"] for x in d["workers"]}))
+                    history = [h for h in history if now - h[0] <= 90] or history[-1:]
+                    t0, then = history[0]
+                    rates = {n: 60 * (g - then.get(n, 0)) / (now - t0) for n, g in history[-1][1].items()} \
+                        if now - t0 >= 5 and d["state"] == "running" else {}
+                    lines = watch_screen(d, rates, queued)
+                lines.append(time.strftime("%H:%M:%S") + "  (Ctrl-C to leave; the test goes on)")
+            except (OSError, ValueError, KeyError) as e:
+                lines = [f"the hub is not answering ({e}); trying again..."]
+            sys.stdout.write("\x1b[H\x1b[J" + "\n".join(lines) + "\n")
+            sys.stdout.flush()
+            time.sleep(args.every)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        link.close()
+
+
 def stop_main(args):
     link = Link(args)
     try:
@@ -968,6 +1061,13 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     for side in ("new", "base"):
         options[side] = {k: (blob(link, cache, v["file"]) if isinstance(v, dict) else v)
                          for k, v in test["options"][side].items()}
+    # Run each engine once before the threads all start it together: the first
+    # launch of a new binary can take many seconds (Windows Defender scans it).
+    for engine in set(engines.values()):
+        try:
+            subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"warm-up of {engine} failed: {e}", flush=True)
     base_s, inc_s, nodes = test["base_s"], test["inc_s"], test["nodes"]
     if test.get("ref_nps") and not nodes:
         nps = bench_nps(engines["base"])
@@ -994,8 +1094,22 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
 
     def thread():
         new, base = sprt.Player(engines["new"], options["new"]), sprt.Player(engines["base"], options["base"])
-        new.start()
-        base.start()
+        # An engine can be slow to start (a virus scanner reading a new binary, a busy
+        # machine); a start that timed out must not cost this thread for the whole test.
+        for player in (new, base):
+            for attempt in range(6):
+                try:
+                    player.start()
+                    break
+                except Exception as e:  # python-chess raises its own errors and asyncio's
+                    try:
+                        player.quit()
+                    except Exception:
+                        pass
+                    if attempt == 5 or over.is_set():
+                        print(f"an engine would not start ({type(e).__name__}: {e}); one thread fewer", flush=True)
+                        return
+                    time.sleep(5 * (attempt + 1))
         try:
             while not over.is_set():
                 task = ask("/task", {})
@@ -1116,12 +1230,17 @@ def main():
     t.add_argument("id", nargs="?", help="follow this test")
     t.add_argument("--report", type=float, default=60.0)
 
+    v = sub.add_parser("watch", help="a live view of the running test, redrawn in place")
+    v.add_argument("id", nargs="?", help="a test to watch (default: whichever is running, one after another)")
+    v.add_argument("--every", type=float, default=2.0, help="seconds between refreshes")
+    add_hub_args(v)
     x = sub.add_parser("stop", help="end a test that is running or queued")
     add_hub_args(x)
     x.add_argument("id", help="the test's id (or its first characters)")
 
     args = ap.parse_args()
-    {"hub": hub_main, "submit": submit_main, "work": work_main, "status": status_main, "stop": stop_main}[
+    {"hub": hub_main, "submit": submit_main, "work": work_main, "status": status_main, "stop": stop_main,
+     "watch": watch_main}[
         args.command](args)
 
 
