@@ -205,7 +205,6 @@ struct SearchTask {
     overhead: u64,
     tb_cfg: TbConfig,
     show_wdl: bool,
-    contempt: i32,
     exp: Arc<Mutex<Experience>>,
     exp_file: String,
     exp_write: bool,
@@ -286,18 +285,8 @@ pub struct Engine {
     auto_overhead: bool,
     lag: Arc<Mutex<LagMeter>>,
     show_wdl: bool,
-    contempt: i32,
-    dynamic_contempt: bool,
-    /// Our rating less the opponent's (`UCI_RatingAdv`); 0 when unknown.
-    rating_adv: i32,
-    /// Our own rating (`Rating`) and the opponent's (from `UCI_Opponent`,
-    /// which is all that lichess-bot sends); 0 when unknown.
-    own_rating: i32,
-    opp_rating: i32,
     /// The opponent's name from `UCI_Opponent`, lower case; empty if unknown.
     opp_name: String,
-    /// Derive contempt from `rating_adv` (`Rating Contempt`).
-    rating_contempt: bool,
     exp: Arc<Mutex<Experience>>,
     exp_file: String,
     exp_write: bool,
@@ -419,7 +408,6 @@ impl Engine {
                             overhead,
                             tb_cfg,
                             show_wdl,
-                            contempt,
                             exp,
                             exp_file,
                             exp_write,
@@ -436,13 +424,13 @@ impl Engine {
                             let ms = book_check_ms(&limits, pos.stm);
                             let mut probe = Limits { movetime: Some(ms), ..Limits::default() };
                             let (best, ..) =
-                                pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, contempt, &shared);
+                                pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, &shared);
                             let top = pool.main.best_score;
                             let mut keep = best == bm || cancel.load(Relaxed);
                             if !keep {
                                 shared.stop.0.store(false, Relaxed);
                                 probe.searchmoves = vec![bm];
-                                pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, contempt, &shared);
+                                pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, &shared);
                                 let gap = (top - pool.main.best_score) * 100 / search::NORMALIZE_PAWN;
                                 keep = gap <= BOOK_CHECK_MARGIN || cancel.load(Relaxed);
                                 if !keep {
@@ -543,7 +531,6 @@ impl Engine {
                                 tb_cfg,
                                 silent || strength.is_some(),
                                 show_wdl,
-                                contempt,
                                 &shared,
                             );
                             if let Some(st) = &strength {
@@ -623,13 +610,7 @@ impl Engine {
             auto_overhead: true,
             lag: Arc::new(Mutex::new(LagMeter::default())),
             show_wdl: false,
-            contempt: 0,
-            dynamic_contempt: false,
-            rating_adv: 0,
-            own_rating: 0,
-            opp_rating: 0,
             opp_name: String::new(),
-            rating_contempt: true,
             exp: Arc::new(Mutex::new(Experience::empty())),
             exp_file: "esper.exp".to_string(),
             exp_write: false,
@@ -998,7 +979,7 @@ impl Engine {
             .collect()
     }
 
-    /// `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]`:
+    /// `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [plies P]`:
     /// work out how to play the lines that start at the current position, and
     /// store the result in `PrepFile`, which is played from before the book.
     ///
@@ -1008,13 +989,13 @@ impl Engine {
     /// the tree grows best first along them. After every search the whole tree
     /// is valued again (see `prep::choose`) and each position's move to play
     /// is the one with the best prospects against an opponent who errs by
-    /// about `err` centipawns, a dead draw costing `contempt`. In a book
+    /// about `err` centipawns. In a book
     /// position only book moves are candidates. Positions already in the file
     /// with at least `ms` behind them are not searched again, so a run
     /// continues where the last one stopped.
     fn prepare(&mut self, args: &[&str]) {
         let (mut ms, mut budget, mut width, mut plies) = (10_000u64, 600u64, 4usize, 16usize);
-        let mut model = prep::Model { margin: 30, err: 40, contempt: 30, us: None, trap: 0.6 };
+        let mut model = prep::Model { margin: 30, err: 40, us: None, trap: 0.6 };
         let (mut opponent, mut beyond, mut plies_set) = (None::<String>, 0usize, false);
         let mut quick_nodes = 1_000_000u64;
         let mut side = self.pos.stm;
@@ -1026,7 +1007,6 @@ impl Engine {
                 "width" => width = v.parse().unwrap_or(width).clamp(1, 8),
                 "margin" => model.margin = v.parse().unwrap_or(model.margin).max(0),
                 "err" => model.err = v.parse().unwrap_or(model.err).max(1),
-                "contempt" => model.contempt = v.parse().unwrap_or(model.contempt),
                 "plies" => {
                     plies = v.parse().unwrap_or(plies);
                     plies_set = true;
@@ -1081,10 +1061,9 @@ impl Engine {
         let saved_multipv = self.multipv;
         self.multipv = width;
         println!(
-            "info string prepare: {ms} ms per position, {budget} s in all, {width} lines, {plies} plies, margin {} err {} contempt {}, file {path} ({} positions)",
+            "info string prepare: {ms} ms per position, {budget} s in all, {width} lines, {plies} plies, margin {} err {}, file {path} ({} positions)",
             model.margin,
             model.err,
-            model.contempt,
             file.positions()
         );
         let start = Instant::now();
@@ -1318,23 +1297,6 @@ impl Engine {
         self.shared.stop.0.store(false, Relaxed);
         self.shared.pondering.0.store(limits.ponder, Relaxed);
         let pool = self.pool.take().unwrap();
-        // Against a weaker opponent a draw is a poor result and against a
-        // stronger one a good one: a known rating gap sets the contempt, an
-        // eighth of a centipawn per point, on top of the `Contempt` option.
-        let adv = match (self.rating_adv, self.own_rating, self.opp_rating) {
-            (0, own, opp) if own > 0 && opp > 0 => own - opp,
-            (adv, ..) => adv,
-        };
-        let rated = if self.rating_contempt { (adv / 8).clamp(-25, 50) } else { 0 };
-        let contempt = if rated != 0 || self.dynamic_contempt {
-            let prev = if pool.main.completed_depth > 0 { pool.main.avg_score } else { 0 };
-            match self.contempt + rated {
-                0 if !self.dynamic_contempt => 0,
-                base => search::dynamic_contempt(&self.pos, &limits, prev, base),
-            }
-        } else {
-            self.contempt * search::NORMALIZE_PAWN / 100
-        };
         let task = Box::new(SearchTask {
             pool,
             pos: self.pos,
@@ -1345,7 +1307,6 @@ impl Engine {
             lag: self.lag.clone(),
             tb_cfg: self.tb,
             show_wdl: self.show_wdl,
-            contempt,
             exp: self.exp.clone(),
             exp_file: self.exp_file.clone(),
             exp_write: self.exp_write,
@@ -1414,26 +1375,15 @@ impl Engine {
             "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
             "telemetry" => self.shared.telemetry.0.store(value.trim().eq_ignore_ascii_case("true"), Relaxed),
             "uci_chess960" => CHESS960.store(value.trim().eq_ignore_ascii_case("true"), Relaxed),
-            "contempt" => {
-                if let Ok(n) = value.parse::<i32>() {
-                    self.contempt = n.clamp(-100, 100);
-                }
-            }
-            "rating" => self.own_rating = value.trim().parse().unwrap_or(0),
             // "<title> <rating> <computer|human> <name>", each possibly `none`.
             "uci_opponent" => {
-                let mut parts = value.split_whitespace();
-                self.opp_rating = parts.nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
-                let name = parts.nth(1).unwrap_or("").to_ascii_lowercase();
+                let name = value.split_whitespace().nth(3).unwrap_or("").to_ascii_lowercase();
                 // Preparation against this opponent takes the place of `PrepFile`.
                 if name != self.opp_name {
                     self.opp_name = name;
                     self.prep_loaded = false;
                 }
             }
-            "uci_ratingadv" => self.rating_adv = value.trim().parse().unwrap_or(0),
-            "rating contempt" => self.rating_contempt = value.trim().eq_ignore_ascii_case("true"),
-            "dynamic contempt" => self.dynamic_contempt = value.trim().eq_ignore_ascii_case("true"),
             "experiencefile" => {
                 let v = value.trim();
                 self.exp_file = if v.is_empty() || v == "<empty>" { String::new() } else { v.to_string() };
@@ -1896,12 +1846,7 @@ impl Engine {
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name Telemetry type check default false");
                 println!("option name UCI_Chess960 type check default false");
-                println!("option name Contempt type spin default 0 min -100 max 100");
-                println!("option name Dynamic Contempt type check default false");
-                println!("option name Rating Contempt type check default true");
-                println!("option name UCI_RatingAdv type spin default 0 min -4000 max 4000");
                 println!("option name UCI_Opponent type string default <empty>");
-                println!("option name Rating type spin default 0 min 0 max 4000");
                 println!("option name ExperienceFile type string default esper.exp");
                 println!("option name ExperienceWrite type check default false");
                 println!("option name EvalFile type string default <embedded>");

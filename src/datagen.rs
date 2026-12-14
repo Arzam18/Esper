@@ -233,7 +233,7 @@ impl Worker {
         self.shared.pondering.0.store(false, Relaxed);
         let limits = Limits { nodes: Some(self.nodes), ..Limits::default() };
         let (best, _, _) =
-            self.pool.run(pos, keys, &limits, 1, 0, TbConfig::DEFAULT, true, false, 0, &self.shared.clone());
+            self.pool.run(pos, keys, &limits, 1, 0, TbConfig::DEFAULT, true, false, &self.shared.clone());
         let s = self.pool.main.best_score;
         let cp = (s.abs() < MATE_BOUND).then_some(s * 100 / NORMALIZE_PAWN);
         (best, cp, s)

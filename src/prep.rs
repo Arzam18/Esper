@@ -70,8 +70,6 @@ pub struct Model {
     /// The opponent's inaccuracy: a move this much worse than the best is
     /// played 1/e times as often.
     pub err: i32,
-    /// What a dead draw (a score of exactly zero) costs the preparing side.
-    pub contempt: i32,
     /// The side that prepares, against one opponent; `None` prepares both.
     pub us: Option<usize>,
     /// How far the opponent is taken to play the quick search's move where
@@ -114,15 +112,14 @@ fn value(
     let scores: f64 = node.lines.iter().filter_map(|l| l.1).map(by_score).sum();
     for (i, &(mv, cp, share)) in node.lines.iter().enumerate() {
         // Past the tree a move is worth what its search said; an unsearched
-        // book move is an open question, better than a known draw; a move
+        // book move is an open question, worth nothing either way; a move
         // from the opponent's games is worth what those games brought, a win
-        // counting 400 and a draw what a dead draw costs, the fewer the games
-        // the nearer to nothing.
+        // counting 400 and a draw nothing, the fewer the games the nearer to
+        // nothing.
         let leaf = || match (cp, node.seen.get(i)) {
-            (Some(0), _) => -model.contempt as f64,
             (Some(c), _) => (if ours { c } else { -c }) as f64,
             (None, Some(&(w, d, l))) if w + d + l > 0 => {
-                (400.0 * (w as f64 - l as f64) - model.contempt as f64 * d as f64) / (w + d + l + 2) as f64
+                400.0 * (w as f64 - l as f64) / (w + d + l + 2) as f64
             }
             (None, _) => 0.0,
         };

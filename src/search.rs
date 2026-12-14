@@ -447,7 +447,6 @@ pub struct Searcher {
     root_move_no: usize,
     pub silent: bool,
     pub show_wdl: bool,
-    pub contempt: i32,
     // results
     pub best_move: Move,
     pub ponder_move: Move,
@@ -457,41 +456,6 @@ pub struct Searcher {
     /// Every MultiPV line of the last completed iteration, best first: move,
     /// score and reply (main thread; read when playing at limited strength).
     pub root_lines: Vec<(Move, i32, Move)>,
-}
-
-/// Dynamic contempt (in internal eval units) for practical bullet/blitz play.
-/// Scales a base contempt (default 20 cp when `base_cp == 0`) by:
-/// - remaining non-pawn material (tapers to 0 in stripped endgames),
-/// - previous search score (fades to 0 when worse than -150 cp so we take draws),
-/// - clock advantage (boosts when ahead vs a low opponent clock; drops to 0 in
-///   zero-increment sub-5s scrambles to avoid flagging).
-pub fn dynamic_contempt(pos: &Position, limits: &Limits, prev_score: i32, base_cp: i32) -> i32 {
-    let base = if base_cp == 0 { 20.0 } else { base_cp as f64 };
-    let nonpawn = 3 * popcount(pos.by_type[KNIGHT] | pos.by_type[BISHOP])
-        + 5 * popcount(pos.by_type[ROOK])
-        + 9 * popcount(pos.by_type[QUEEN]);
-    let phase = (nonpawn as f64 / 62.0).clamp(0.0, 1.0);
-    let score_scale = if prev_score == NONE || prev_score.abs() >= MATE_BOUND {
-        1.0
-    } else {
-        let score_cp = prev_score * 100 / NORMALIZE_PAWN;
-        ((score_cp + 150) as f64 / 100.0).clamp(0.0, 1.0)
-    };
-    let us = pos.stm;
-    let (mut clock_bonus_cp, mut clock_mult) = (0.0, 1.0);
-    if let (Some(my_t), Some(op_t)) = (limits.time[us], limits.time[us ^ 1]) {
-        let my_inc = limits.inc[us];
-        if my_inc == 0 && my_t < 5_000 {
-            clock_mult = 0.0;
-        } else if my_t * 10 < op_t * 6 {
-            clock_mult = 0.35;
-        } else if my_t * 10 > op_t * 13 && op_t < 30_000 {
-            let ratio = ((my_t as f64 / op_t.max(1) as f64) - 1.3).clamp(0.0, 1.5);
-            clock_bonus_cp = 10.0 * ratio;
-        }
-    }
-    let cp = ((base + clock_bonus_cp) * phase * score_scale * clock_mult).round() as i32;
-    cp.clamp(-100, 100) * NORMALIZE_PAWN / 100
 }
 
 /// Linear interpolation of `x` from [x0, x1] to [y0, y1] (not clamped).
@@ -1526,7 +1490,6 @@ impl Searcher {
             root_move_no: 0,
             silent: false,
             show_wdl: false,
-            contempt: 0,
             best_move: Move::NONE,
             ponder_move: Move::NONE,
             best_score: 0,
@@ -2227,15 +2190,8 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn draw_score(&self, ply: usize) -> i32 {
-        let jitter = -1 + (self.nodes & 2) as i32;
-        if self.contempt == 0 {
-            jitter
-        } else if ply & 1 == 0 {
-            -self.contempt + jitter
-        } else {
-            self.contempt + jitter
-        }
+    fn draw_score(&self) -> i32 {
+        -1 + (self.nodes & 2) as i32
     }
 
     fn check_time(&mut self) {
@@ -2298,13 +2254,13 @@ impl Searcher {
         let pos = self.pos_at(ply);
         let in_check = pos.checkers != 0;
         if self.is_draw(ply) == DrawState::Draw {
-            return self.draw_score(ply);
+            return self.draw_score();
         }
         if ply >= MAX_PLY {
             return if in_check { 0 } else { self.evaluate(ply) };
         }
         if SF_UPCOMING_REP && alpha < 0 && cuckoo::upcoming_repetition(&pos, &self.keys, ply) {
-            alpha = self.draw_score(ply);
+            alpha = self.draw_score();
             if alpha >= beta {
                 return alpha;
             }
@@ -2494,11 +2450,11 @@ impl Searcher {
         if !root {
             let draw = self.is_draw(ply);
             if draw == DrawState::Draw {
-                return self.draw_score(ply);
+                return self.draw_score();
             }
             near_rep = draw == DrawState::NearRep;
             if ply >= MAX_PLY {
-                return if in_check { self.draw_score(ply) } else { self.evaluate(ply) };
+                return if in_check { self.draw_score() } else { self.evaluate(ply) };
             }
             alpha = alpha.max(-MATE + ply as i32);
             beta = beta.min(MATE - ply as i32 - 1);
@@ -2507,7 +2463,7 @@ impl Searcher {
             }
             // The side to move can repeat a position: a draw is the least it gets.
             if SF_UPCOMING_REP && alpha < 0 && cuckoo::upcoming_repetition(&pos, &self.keys, ply) {
-                alpha = self.draw_score(ply);
+                alpha = self.draw_score();
                 if alpha >= beta {
                     return alpha;
                 }
@@ -3926,7 +3882,6 @@ enum WorkerJob {
         overhead: u64,
         tb: TbConfig,
         show_wdl: bool,
-        contempt: i32,
     },
     Clear,
     ClearTT(Arc<TT>),
@@ -4019,11 +3974,10 @@ impl ThreadPool {
                         };
                         let result = match job {
                             WorkerJob::Idle => None,
-                            WorkerJob::Search { pos, keys, limits, overhead, tb, show_wdl, contempt } => {
+                            WorkerJob::Search { pos, keys, limits, overhead, tb, show_wdl } => {
                                 searcher.prepare(&pos, &keys, &limits, 1, overhead, tb);
                                 searcher.silent = true;
                                 searcher.show_wdl = show_wdl;
-                                searcher.contempt = contempt;
                                 searcher.iterate();
                                 Some(ThreadResult::from_searcher(&searcher))
                             }
@@ -4117,7 +4071,6 @@ impl ThreadPool {
         tb: TbConfig,
         silent: bool,
         show_wdl: bool,
-        contempt: i32,
         shared: &Arc<Shared>,
     ) -> (Move, Move, u64) {
         for n in shared.nodes[..self.threads]
@@ -4132,7 +4085,6 @@ impl ThreadPool {
         self.main.prepare(pos, keys, limits, multipv, overhead, tb);
         self.main.silent = silent;
         self.main.show_wdl = show_wdl;
-        self.main.contempt = contempt;
 
         shared.increase_depth.0.store(true, Relaxed);
         shared.stop_on_ponderhit.0.store(false, Relaxed);
@@ -4144,7 +4096,6 @@ impl ThreadPool {
             overhead,
             tb,
             show_wdl,
-            contempt,
         });
 
         self.main.iterate();

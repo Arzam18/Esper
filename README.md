@@ -349,12 +349,7 @@ esper -t 4 bench
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
 | `SyzygyProbeLimit` | 7 | Only probe positions with at most this many pieces |
-| `Contempt` | 0 | Centipawns a draw by repetition, the fifty-move rule or stalemate is scored against the engine; negative values make it welcome draws |
-| `Dynamic Contempt` | false | Scale the contempt by the position: less with little material, none when clearly worse or very short of time, more when ahead on the clock (a base of 20 when `Contempt` is 0) |
-| `Rating Contempt` | true | When the rating gap to the opponent is known, add an eighth of a centipawn of contempt per rating point (at most 50, at least -25), scaled like `Dynamic Contempt`: avoid draws against weaker opponents, accept them against stronger ones |
-| `UCI_RatingAdv` | 0 | The engine's rating less the opponent's; 0 when unknown |
-| `UCI_Opponent` | | The opponent as `title rating computer\|human name`; with `Rating` it gives the rating gap when `UCI_RatingAdv` is not set |
-| `Rating` | 0 | The engine's own rating, for use with `UCI_Opponent` |
+| `UCI_Opponent` | | The opponent as `title rating computer\|human name`; the name picks the preparation file in `PrepDir` |
 | `OwnBook` | false | Play opening moves from the book |
 | `BookFile` | `<embedded>` | The built-in book, or the path of any Polyglot `.bin` book |
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
@@ -387,7 +382,7 @@ These are typed at the engine prompt (or given on the command line).
 | `losses [ms]` | Runs the positions from lost games in `suites/losses.epd` (built in) at `ms` per position, default 10000: each is a move Esper missed or a mistake it made |
 | `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
-| `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]` | Works out how to play the lines from the current position, favouring winning chances over forced draws, and stores them in `PrepFile` |
+| `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [plies P]` | Works out how to play the lines from the current position, favouring lines where the opponent can go wrong, and stores them in `PrepFile` |
 | `prepare opponent NAME as white\|black [beyond N] ...` | The same against one opponent, whose moves come from `prep/NAME.scout` (see `tools/scout.py`); the result is `prep/NAME.bin` |
 | `tbprobe` | Shows the tablebase WDL and root DTZ result for the current position |
 | `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N] [min-elo=N] [analysed=keep\|skip]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
@@ -548,11 +543,9 @@ The move stored for a position is not simply the one the search scored highest.
 After every search the whole tree is valued again for each colour, as if that
 side were the one preparing: it takes the candidate with the best prospects,
 while the other side's replies are weighted by how good they are, a move `err`
-centipawns (default 40) below the best being played 1/e times as often, and a
-score of exactly zero, a dead draw, costs the preparing side `contempt`
-centipawns (default 30). So a line where the opponent has to keep finding the
-only move is preferred to one that is equal whatever they play, and a forced
-draw is avoided when something else is within `margin`. Inside the book the
+centipawns (default 40) below the best being played 1/e times as often. So a
+line where the opponent has to keep finding the only move is preferred to one
+that is equal whatever they play. Inside the book the
 choice is only ever among book moves. One file serves both colours.
 
 The result is saved after every search to `PrepFile` (a Polyglot file, looked
