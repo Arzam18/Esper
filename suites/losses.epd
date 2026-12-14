@@ -1,0 +1,17 @@
+# Positions from games Esper lost, each with the move it missed (`bm`) or the
+# mistake it made (`am`). Run with `losses [ms]`, or `epd suites/losses.epd ms`.
+#
+# HURC5iPl (bullet 1+1, 2026-12-13, Esper 2.3.0 as Black vs Weyew1): Black misjudged
+# White's g-file attack. After 30...Qd7 31.Bxa4 Qc8 32.Rag1 Rxf5 the deflection
+# 33.Nxc4! Bxc4 34.Bc6 Rf7 35.Be4 wins the exchange with mate threats on h7.
+# Stockfish, one thread: Nxc4 after 379k nodes; Esper 2.3.0: not found in 39M
+# (with 10 threads it needs depth 27, about 9 s). Stockfish at depth 27 on the
+# ply-59 position: Ng8 -2.49, Qd7 -3.41.
+r1q4k/4n2p/3p4/p2bprRQ/B1p5/2PnB2P/1P1N1P1K/6R1 w - - bm Nxc4; id "HURC5iPl.64";
+r4r1k/2q1n2p/3p4/p2bpPRQ/p1p5/2PnB2P/1PBN1P1K/R7 b - - bm Ng8; am Qd7; id "HURC5iPl.59";
+#
+# J0Adu1Hy (blitz 3+1, 2026-12-13, Esper 2.3.0 as Black vs Weyew1): the book's last
+# move, 16...Qb6, came out of the embedded book at weight 10000 against 7500 for
+# Nc4 (now weight 0). Stockfish at depth 26: Nc4 -0.44, Ra8 -0.54, Qb6 about -1.31.
+# Esper without the book: Nc4 -0.41. Suites search directly, so this checks the search.
+2r1r1k1/2qbbppp/p2p1n2/np1Pp3/4P3/4NN1P/PPB2PP1/R1BQR1K1 b - - bm Nc4; am Qb6; id "J0Adu1Hy.31";

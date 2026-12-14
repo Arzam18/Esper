@@ -20,6 +20,7 @@ use crate::clock::Instant;
 const NAME: &str = concat!("Esper ", env!("CARGO_PKG_VERSION"));
 /// The "Win at Chess" tactical test suite (300 positions).
 const WAC_EPD: &str = include_str!("../suites/wac.epd");
+const LOSSES_EPD: &str = include_str!("../suites/losses.epd");
 const SEARCH_STACK: usize = 16 * 1024 * 1024;
 const BENCH_FENS: [&str; 12] = [
     START_FEN,
@@ -1972,6 +1973,10 @@ impl Engine {
             "wac" => {
                 let ms = args.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
                 self.run_suite("WAC", WAC_EPD, ms);
+            }
+            "losses" => {
+                let ms = args.first().and_then(|s| s.parse().ok()).unwrap_or(10000);
+                self.run_suite("Losses", LOSSES_EPD, ms);
             }
             "epd" => match args.first().map(std::fs::read_to_string) {
                 Some(Ok(text)) => {

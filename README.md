@@ -384,6 +384,7 @@ These are typed at the engine prompt (or given on the command line).
 | `smpbench [depth] [threads]` | Times the same search at 1, 2, 4… threads and reports the speed-up |
 | `evalbench [n]` | Measures NNUE evaluation throughput |
 | `wac [ms]` | Runs the 300 "Win at Chess" positions (built in from `suites/wac.epd`) at `ms` per position, default 1000, and reports the number solved |
+| `losses [ms]` | Runs the positions from lost games in `suites/losses.epd` (built in) at `ms` per position, default 10000: each is a move Esper missed or a mistake it made |
 | `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
 | `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]` | Works out how to play the lines from the current position, favouring winning chances over forced draws, and stores them in `PrepFile` |
@@ -716,6 +717,7 @@ distance. `info` lines include `tbhits`.
 | `src/tune.rs` | Tunable search parameters |
 | `src/uci.rs` | UCI front end and the extra commands |
 | `suites/wac.epd` | Win at Chess test suite |
+| `suites/losses.epd` | Regression positions from games Esper lost |
 | `tools/` | SPRT and SPSA scripts |
 | `esper.svg`, `esper.ico`, `esper.rc` | Logo, and the Windows icon made from it (built into `esper.exe` by `build.rs`) |
 | `third_party/fathom/` | Vendored Fathom tablebase prober (C, MIT) |
