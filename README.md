@@ -765,7 +765,10 @@ other commands read it from the hub's machine themselves (or pass `--token`).
 not be open to the internet. Tests queue and run one at a time; `status` shows
 the queue and the last results, and `stop ID` ends a test. To compare two
 networks, give the same commit twice and `--new-option EvalFile=@new.esprnet`:
-a value starting with `@` is a file sent on to the workers. `--ref-nps` scales
+a value starting with `@` is a file sent on to the workers. A worker builds each engine for its own CPU and with
+profile-guided optimisation, as `tools/pgo.sh` does (it falls back to a build
+without PGO if no matching `llvm-profdata` is found; `work --plain-build` makes
+the portable release build instead). `--ref-nps` scales
 the time control to each machine's speed. Workers can be stopped and started
 while a test runs. `python3 -I tools/fleet.py --help` has the rest. The
 openings are `tools/openings.txt` unless `--openings` names another file.

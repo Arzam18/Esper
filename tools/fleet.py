@@ -58,6 +58,7 @@ Give a worker no more --concurrency than the machine has physical cores, and
 nothing else heavy to do: an engine starved of CPU loses on time.
 """
 import argparse
+import glob
 import hashlib
 import importlib.util
 import io
@@ -85,6 +86,8 @@ PORT = 8642
 HEX = re.compile(r"\A[0-9a-f]{40,64}\Z")
 # A file of the source larger than this travels by its content hash, not inside the source archive.
 BIG_FILE = 1 << 20
+# rustc flags of a build for the machine it runs on.
+NATIVE = ["-C", "target-cpu=native"]
 
 
 def load_sprt():
@@ -811,9 +814,93 @@ def blob(link, cache, digest):
     return path
 
 
-def build(link, cache, sha, embeds):
-    """The engine of one commit, built once."""
-    out = os.path.join(cache, "bin", sha, exe_name())
+def rustc_facts():
+    """rustc's host triple and LLVM major version."""
+    out = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout
+    host = re.search(r"^host: (\S+)", out, re.M)
+    llvm = re.search(r"^LLVM version: (\d+)", out, re.M)
+    return (host.group(1) if host else None), (llvm.group(1) if llvm else None)
+
+
+def find_profdata(llvm):
+    """An llvm-profdata of rustc's LLVM version (LLVM_PROFDATA, rustup's llvm-tools, or the PATH), or None."""
+    found = [os.environ.get("LLVM_PROFDATA")]
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    if sysroot:
+        found += glob.glob(os.path.join(sysroot, "lib", "rustlib", "*", "bin", "llvm-profdata*"))
+    found.append(shutil.which("llvm-profdata"))
+    for tool in found:
+        if not tool or not os.path.exists(tool):
+            continue
+        version = subprocess.run([tool, "--version"], capture_output=True, text=True).stdout
+        m = re.search(r"LLVM version (\d+)", version)
+        if m and m.group(1) == llvm:
+            return tool
+    return None
+
+
+def cargo(src, target, flags, host=None):
+    """One release build with these rustc flags; the path of the engine it made."""
+    # CARGO_ENCODED_RUSTFLAGS carries paths with spaces, and replaces .cargo/config.toml's flags.
+    env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    env.pop("RUSTFLAGS", None)
+    # An explicit --target keeps the flags off build scripts.
+    done = subprocess.run(["cargo", "build", "--release"] + (["--target", host] if host else []),
+                          cwd=src, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"cargo build failed:\n{done.stderr[-3000:]}")
+    return os.path.join(target, *([host] if host else []), "release", exe_name())
+
+
+def build_pgo(src, cache, nets):
+    """A profile-guided build for this machine's CPU, as tools/pgo.sh makes one.
+
+    The profile comes from the engine's bench on its embedded network and on
+    each network in `nets` (the test's EvalFile): code the profile never saw is
+    optimised as never run, and a network trained on that way searches far slower.
+    """
+    host, llvm = rustc_facts()
+    profdata = find_profdata(llvm)
+    if not host or not profdata:
+        raise RuntimeError(f"no llvm-profdata for LLVM {llvm} (try `rustup component add llvm-tools`)")
+    data = os.path.join(cache, "pgo-data")
+    shutil.rmtree(data, ignore_errors=True)
+    os.makedirs(data)
+    try:
+        gen = cargo(src, os.path.join(cache, "target-pgo-gen"), NATIVE + [f"-Cprofile-generate={data}"], host)
+        runs = [(["bench", "13"], None)]
+        runs += [([], f"setoption name EvalFile value {net}\nbench 13\nquit\n") for net in nets]
+        for argv, stdin in runs:
+            ran = subprocess.run([gen] + argv, input=stdin, capture_output=True, text=True, timeout=1800, cwd=src)
+            if ran.returncode:
+                raise RuntimeError(f"the training run failed: {ran.stderr[-500:]}")
+        merged = os.path.join(data, "esper.profdata")
+        raw = glob.glob(os.path.join(data, "*.profraw"))
+        done = subprocess.run([profdata, "merge", "-o", merged] + raw, capture_output=True, text=True)
+        if done.returncode:
+            raise RuntimeError(f"llvm-profdata merge failed: {done.stderr[-500:]}")
+        # A hottest function that ran only a few hundred times means the profile is broken (see tools/pgo.sh).
+        shown = subprocess.run([profdata, "show", merged], capture_output=True, text=True).stdout
+        m = re.search(r"Maximum function count: (\d+)", shown)
+        if not m or int(m.group(1)) < 100000:
+            raise RuntimeError(f"the profile looks broken (maximum function count {m.group(1) if m else '?'})")
+        use = NATIVE + [f"-Cprofile-use={merged}", "-Cllvm-args=-pgo-warn-missing-function=false"]
+        return cargo(src, os.path.join(cache, "target-pgo-use"), use, host)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("the training run took too long")
+
+
+def build(link, cache, sha, embeds, nets=(), plain=False):
+    """The engine of one commit, built once: for this machine's CPU and with PGO, or as a plain release build.
+
+    `nets` are network files (by content hash) the test loads with EvalFile; a
+    PGO build is made for them, so it is kept apart from one made for others.
+    """
+    if plain:
+        kind = "plain"
+    else:
+        kind = "pgo" + ("-" + hashlib.sha256("".join(sorted(nets)).encode()).hexdigest()[:12] if nets else "")
+    out = os.path.join(cache, "bin", f"{sha}-{kind}", exe_name())
     if os.path.exists(out):
         return out
     src = os.path.join(cache, "src", sha)
@@ -831,19 +918,33 @@ def build(link, cache, sha, embeds):
         dest = os.path.join(src, *path.split("/"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(blob(link, cache, digest), dest)
-    # One target folder for every commit: the dependencies are compiled once.
-    target = os.path.join(cache, "target")
-    env = dict(os.environ, CARGO_TARGET_DIR=target)
     t0 = time.monotonic()
-    done = subprocess.run(["cargo", "build", "--release"], cwd=src, env=env, capture_output=True, text=True)
-    if done.returncode:
-        raise RuntimeError(f"cargo build of {sha[:10]} failed:\n{done.stderr[-3000:]}")
+    how = "plain"
+    if plain:
+        # One target folder for every commit: the dependencies are compiled once.
+        made = cargo_plain(src, os.path.join(cache, "target"))
+    else:
+        try:
+            made, how = build_pgo(src, cache, [blob(link, cache, net) for net in sorted(nets)]), "PGO, native CPU"
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            print(f"PGO build of {sha[:10]} failed, building without it: {str(e).strip()[-600:]}", flush=True)
+            made, how = cargo(src, os.path.join(cache, "target-native"), NATIVE), "native CPU, no PGO"
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    shutil.copy2(os.path.join(target, "release", exe_name()), out + ".tmp")
+    shutil.copy2(made, out + ".tmp")
     os.replace(out + ".tmp", out)
     shutil.rmtree(src, ignore_errors=True)
-    print(f"built {sha[:10]} in {time.monotonic() - t0:.0f} s", flush=True)
+    shutil.rmtree(os.path.join(cache, "pgo-data"), ignore_errors=True)
+    print(f"built {sha[:10]} ({how}) in {time.monotonic() - t0:.0f} s", flush=True)
     return out
+
+
+def cargo_plain(src, target):
+    """`cargo build --release` as the repository configures it (the portable build)."""
+    env = dict(os.environ, CARGO_TARGET_DIR=target)
+    done = subprocess.run(["cargo", "build", "--release"], cwd=src, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"cargo build failed:\n{done.stderr[-3000:]}")
+    return os.path.join(target, "release", exe_name())
 
 
 def bench_nps(engine):
@@ -857,10 +958,12 @@ def bench_nps(engine):
     return best
 
 
-def play_test(link, cache, test, concurrency, sprt):
+def play_test(link, cache, test, concurrency, sprt, plain=False):
     """Play pairs of one test until the hub says stop. True if it ended, False if the hub went away."""
-    engines = {side: build(link, cache, test["commits"][side], test["embeds"][test["commits"][side]])
-               for side in ("new", "base")}
+    engines = {}
+    for side in ("new", "base"):
+        nets = [v["file"] for k, v in test["options"][side].items() if isinstance(v, dict) and k == "EvalFile"]
+        engines[side] = build(link, cache, test["commits"][side], test["embeds"][test["commits"][side]], nets, plain)
     options = {}
     for side in ("new", "base"):
         options[side] = {k: (blob(link, cache, v["file"]) if isinstance(v, dict) else v)
@@ -949,7 +1052,7 @@ def work_main(args):
                 continue
             waiting = False
             try:
-                play_test(link, cache, test, args.concurrency, sprt)
+                play_test(link, cache, test, args.concurrency, sprt, args.plain_build)
             except Exception as e:  # a failed build or download: say so, and leave this test alone
                 print(f"test {test['id']}: {e}", file=sys.stderr, flush=True)
                 failed = test["id"]
@@ -1005,6 +1108,8 @@ def main():
                    help="games at once (default half the logical CPUs)")
     w.add_argument("--name", default=platform.node() or "worker", help="how this worker is listed")
     w.add_argument("--cache", default=os.path.join("~", ".cache", "esper-fleet"), help="builds and downloads")
+    w.add_argument("--plain-build", action="store_true",
+                   help="build with plain `cargo build --release`, not for this machine's CPU with PGO")
 
     t = sub.add_parser("status", help="show the queue and the last results, or follow one test")
     add_hub_args(t)
