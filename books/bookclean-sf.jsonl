@@ -120005,3 +120005,7 @@
 {"fen": "rnbq1rk1/ppppbppp/8/3Pp3/P2P4/2P5/1P3PPP/R1BQKBNR b KQ - 0 7", "depth": 20, "engine": "stockfish 19", "scores": {"e5d4": 12, "d7d6": 8}, "best": ["e5d4", 5]}
 {"fen": "r1bqkbnr/ppp2ppp/2n5/3p4/P2Pp3/4P3/1PPN1PPP/RNBQKB1R b KQkq - 1 5", "depth": 20, "engine": "stockfish 19", "scores": {"f7f5": 54, "g8f6": 26}, "best": ["f7f5", 56]}
 {"fen": "r1bqkb1r/ppp2ppp/5n2/3p4/PnPPp3/4P3/1P1NBPPP/RNBQK2R b KQkq - 0 7", "depth": 20, "engine": "stockfish 19", "scores": {"c7c6": 38, "c8f5": 23}, "best": ["c8f5", 29]}
+{"fen": "rnbqkb1r/ppp1pppp/5n2/3p4/2PP4/5N2/PP2PPPP/RNBQKB1R b KQkq - 0 3", "depth": 20, "engine": "stockfish 19", "scores": {"d5c4": -23, "e7e6": -24, "c7c6": -30}, "best": ["d5c4", -19]}
+{"fen": "rnbqkb1r/pp2pppp/2p2n2/3p4/2PP4/4PN2/PP3PPP/RNBQKB1R b KQkq - 0 4", "depth": 20, "engine": "stockfish 19", "scores": {"c8f5": -20, "c8g4": -24, "e7e6": -32, "a7a6": -32, "g7g6": -41}, "best": ["c8f5", -17]}
+{"fen": "rn1qkb1r/pp2pppp/2p2n2/3p1b2/2PP4/4PN2/PP3PPP/RNBQKB1R w KQkq - 1 5", "depth": 20, "engine": "stockfish 19", "scores": {"b1c3": 25}, "best": ["b1c3", 20]}
+{"fen": "rn1qkb1r/pp2pppp/2p2n2/3p1b2/2PP4/2N1PN2/PP3PPP/R1BQKB1R b KQkq - 2 5", "depth": 20, "engine": "stockfish 19", "scores": {"e7e6": -25, "b8a6": -83}, "best": ["e7e6", -23]}
