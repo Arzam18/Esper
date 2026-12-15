@@ -64,6 +64,18 @@ parameter, --dry-run shows them. Workers need no `--features tune` build: the
 engine takes the T_ options either way. The summary ends with the values as
 src/tune.rs lines. `status`, `watch` and `stop` work for both kinds.
 
+Book cleaning: `bookclean` hands a tools/bookclean.py pass to the same
+workers (it takes the same options as that script, and --threads/--hash for
+each worker's Stockfish). It walks the book here, sends the hub the positions
+that need searching with their book moves and what --cache already knows, and
+the workers settle them a few at a time with their own Stockfish (worker
+option --stockfish; a worker without cargo can still take these). When the run
+is done the same command fetches the searches into --cache and writes --out:
+
+    mac$    python3 -I tools/fleet.py bookclean --via me@vps --reach 0.0001 --seed games/*.pgn
+
+Ctrl-C only stops watching; run the command again to carry on or collect.
+
 Safety: a worker builds and runs whatever source the hub hands it, and the
 token is all that stands between the hub and anyone who can connect to it. Keep
 the hub on 127.0.0.1 and use --via (or put it behind HTTPS); do not open its
@@ -108,6 +120,14 @@ NATIVE = ["-C", "target-cpu=native"]
 def load_sprt():
     """tools/sprt.py as a module (python3 -I leaves the script's folder off the path)."""
     spec = importlib.util.spec_from_file_location("sprt", os.path.join(HERE, "sprt.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_bookclean():
+    """tools/bookclean.py as a module."""
+    spec = importlib.util.spec_from_file_location("bookclean", os.path.join(HERE, "bookclean.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -512,7 +532,164 @@ class SpsaRun:
         return {"stop": self.state != "running"}
 
 
-RUN_KINDS = {"sprt": Run, "spsa": SpsaRun}
+class BookRun:
+    """One pass of tools/bookclean.py on the hub: the book positions to judge with
+    Stockfish, handed out a few at a time, and the searches the workers send back.
+
+    The spec carries each position with its book moves and what the submitter's
+    cache already knows of it; a worker settles a position as bookclean.py does
+    (searching again as removed moves let lighter ones play) and returns its
+    search records, which the hub appends to tests/ID.book.jsonl. That file is
+    the progress: a restarted hub reads which positions are done from it.
+    """
+
+    kind = "book"
+    GAME = False
+    KEYS = ("positions", "params", "threads", "hash", "batch", "names")
+
+    def __init__(self, hub, spec, saved=None):
+        self.hub, self.spec = hub, spec
+        self.id = spec["id"]
+        saved = saved or {}
+        self.state = saved.get("state", "queued")
+        self.created = saved.get("created", time.time())
+        self.ended = saved.get("ended")
+        self.done, self.done_by, self.searches = set(), {}, 0
+        if os.path.exists(self.records_file()):
+            with open(self.records_file()) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:  # a line cut short when the hub stopped
+                        continue
+                    self.count(r)
+        self.seen, self.leases = {}, {}  # leases: position -> when it was given out
+        self.next = 0
+        self.started, self.done_at_start = None, 0
+
+    def records_file(self):
+        return os.path.join(self.hub.dir, "tests", self.id + ".book.jsonl")
+
+    def count(self, r):
+        if r["i"] not in self.done:
+            self.done.add(r["i"])
+            self.done_by[r["worker"]] = self.done_by.get(r["worker"], 0) + 1
+            self.searches += len(r["records"])
+
+    def save(self):
+        write_json(os.path.join(self.hub.dir, "tests", self.id + ".json"), {
+            "spec": self.spec, "state": self.state, "created": self.created, "ended": self.ended})
+
+    def title(self):
+        s, p = self.spec, self.spec["params"]
+        return f"{self.id}  book clean {s['names']['book']}  {len(s['positions'])} positions  depth {p['depth']}"
+
+    def describe(self):
+        s = self.spec
+        return {"id": self.id, "kind": self.kind, "params": s["params"], "threads": s["threads"],
+                "hash": s["hash"], "stopped": False}
+
+    def resubmit(self, spec):
+        self.spec["batch"], self.spec["lease"] = spec["batch"], spec["lease"]
+        if self.state in ("queued", "running"):
+            return "already " + self.state
+        if len(self.done) >= len(self.spec["positions"]):
+            return None
+        self.state, self.ended, self.created = "queued", None, time.time()
+        return f"carrying on after {len(self.done)} positions"
+
+    def begin(self):
+        self.state = "running"
+        self.started = time.monotonic()
+        self.done_at_start = len(self.done)
+        self.save()
+        print(f"starting {self.title()}", flush=True)
+
+    def end(self, state):
+        self.state, self.ended = state, time.time()
+        self.leases.clear()
+        self.save()
+        print(self.summary(), flush=True)
+
+    def rate(self):
+        """Positions a second since this hub process began the run, or None."""
+        if self.state != "running" or self.started is None:
+            return None
+        elapsed, settled = time.monotonic() - self.started, len(self.done) - self.done_at_start
+        return settled / elapsed if settled and elapsed > 0 else None
+
+    def line(self):
+        total = len(self.spec["positions"])
+        line = f"positions {len(self.done):5d}/{total}  {self.searches} searches"
+        rate = self.rate()
+        if rate:
+            line += f"  {60 * rate:.1f} positions/min, done in {clock((total - len(self.done)) / rate)}"
+        if self.state == "running":
+            now = time.monotonic()
+            live = sorted(n for n, t in self.seen.items() if now - t < 120)
+            line += f"  workers: {', '.join(live) if live else 'none'}"
+        return line
+
+    def data(self):
+        now, total = time.monotonic(), len(self.spec["positions"])
+        return {"id": self.id, "kind": self.kind, "title": self.title(), "state": self.state,
+                "positions": len(self.done), "total": total, "searches": self.searches,
+                "in_play": len(self.leases), "games": len(self.done), "max_games": total,
+                "workers": [{"name": n, "games": self.done_by.get(n, 0),
+                             "ago": round(now - self.seen[n]) if n in self.seen else None}
+                            for n in sorted(set(self.done_by) | set(self.seen))]}
+
+    def summary(self):
+        total = len(self.spec["positions"])
+        result = {"finished": "every position searched", "stopped": "stopped by hand"}.get(self.state, self.state)
+        return "\n".join([f"final {self.title()}",
+                          f"  {len(self.done)}/{total} positions ({result}), {self.searches} searches",
+                          "  positions by worker: " + ", ".join(f"{n} {g}" for n, g in sorted(self.done_by.items())),
+                          "  `fleet.py bookclean` with the same options fetches the searches and writes the book"])
+
+    def take(self, worker):
+        """Positions for a worker: {"positions": [{"i", "fen", "moves", "known"}]}, {"wait"} or {"stop"}."""
+        self.seen[worker] = now = time.monotonic()
+        if self.state != "running":
+            return {"stop": True}
+        positions, out = self.spec["positions"], []
+        expired = sorted(i for i, t in self.leases.items() if now - t > self.spec["lease"])
+        while len(out) < self.spec["batch"]:
+            if expired:
+                i = expired.pop(0)
+            else:
+                while self.next < len(positions) and (self.next in self.done or self.next in self.leases):
+                    self.next += 1
+                if self.next >= len(positions):
+                    break
+                i = self.next
+            self.leases[i] = now
+            out.append(dict(positions[i], i=i))
+        return {"positions": out} if out else {"wait": 10}
+
+    def report(self, worker, r):
+        """Settled positions: r = {"results": [{"i", "records": [cache lines]}]}."""
+        self.seen[worker] = time.monotonic()
+        if self.state != "running":
+            return {"stop": True}
+        with open(self.records_file(), "a") as f:
+            for x in r["results"]:
+                i = int(x["i"])
+                self.leases.pop(i, None)
+                if i in self.done or not 0 <= i < len(self.spec["positions"]):
+                    continue
+                fen = self.spec["positions"][i]["fen"]
+                records = [rec for rec in x["records"] if isinstance(rec, dict) and rec.get("fen") == fen]
+                line = {"i": i, "worker": worker, "records": records}
+                f.write(json.dumps(line) + "\n")
+                self.count(line)
+        if len(self.done) >= len(self.spec["positions"]):
+            self.end("finished")
+        return {"stop": self.state != "running"}
+
+
+RUN_KINDS = {"sprt": Run, "spsa": SpsaRun, "book": BookRun}
+GAME_KEYS = ("commits", "embeds", "options", "names", "tc", "nodes", "openings", "ref_nps")
 
 
 class Hub:
@@ -547,20 +724,21 @@ class Hub:
 
     def needed(self, spec):
         """The files a spec refers to, as (kind, name)."""
-        out = {("src", sha) for sha in spec["commits"].values()}
-        out |= {("blob", d) for per in spec["embeds"].values() for d in per.values()}
-        out |= {("blob", v["file"]) for o in spec["options"].values() for v in o.values() if isinstance(v, dict)}
+        out = {("src", sha) for sha in spec.get("commits", {}).values()}
+        out |= {("blob", d) for per in spec.get("embeds", {}).values() for d in per.values()}
+        out |= {("blob", v["file"]) for o in spec.get("options", {}).values() for v in o.values()
+                if isinstance(v, dict)}
         return sorted(out)
 
     def submit(self, spec):
         cls = RUN_KINDS.get(spec.get("kind", "sprt"))
         if cls is None:
             return {"error": "unknown kind of test (is the hub's fleet.py older than yours?)"}
-        for key in ("id", "commits", "embeds", "options", "names", "tc", "nodes", "openings", "ref_nps",
-                    "lease") + cls.KEYS:
+        game = getattr(cls, "GAME", True)
+        for key in ("id", "lease") + (GAME_KEYS if game else ()) + cls.KEYS:
             if key not in spec:
                 return {"error": f"the test lacks {key}"}
-        if not HEX.match(spec["id"] + "0" * 24) or not spec["openings"]:
+        if not HEX.match(spec["id"] + "0" * 24) or not spec["openings" if game else "positions"]:
             return {"error": "malformed test"}
         missing = [f"{k}/{n}" for k, n in self.needed(spec) if not HEX.match(n) or not os.path.exists(self.file(k, n))]
         if missing:
@@ -644,6 +822,11 @@ def make_handler(hub, token):
                 with hub.lock:
                     run = hub.current()
                     self.reply(200, run.describe() if run else {"id": None, "stopped": True})
+            elif len(parts) == 2 and parts[0] == "book" and HEX.match(parts[1]):
+                path = os.path.join(hub.dir, "tests", parts[1] + ".book.jsonl")
+                with hub.lock:
+                    body = open(path, "rb").read() if os.path.exists(path) else b""
+                self.reply(200, body, "application/x-ndjson")
             elif parts[0] == "status" and len(parts) <= 2:
                 self.reply(200, hub.status(parts[1] if len(parts) == 2 else None))
             elif where and os.path.exists(hub.file(*where)):
@@ -1164,6 +1347,57 @@ def spsa_main(args):
         link.close()
 
 
+def bookclean_main(args):
+    """Hand a tools/bookclean.py pass to the workers; once it is done, merge their searches and write the book."""
+    bc = load_bookclean()
+    run = bc.Pass(args)
+    if run.new:
+        positions = []
+        for _, fen in run.new:
+            board = __import__("chess").Board(fen)
+            known = run.done.get(fen) or {"scores": {}, "best": None}
+            positions.append({"fen": fen, "moves": [[m.uci(), w] for _, m, w in run.moves(board)],
+                              "known": {"scores": known["scores"], "best": known["best"]}})
+        signature = {"kind": "book", "params": run.params, "positions": positions}
+        spec = dict(signature, id=hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:40],
+                    names={"book": os.path.basename(args.book)}, threads=args.threads, hash=args.hash,
+                    batch=args.batch, lease=args.lease)
+        link = Link(args)
+        try:
+            answer = send_spec(link, spec, {})
+            print(f"book clean {answer['id']}: {answer['note']}\n  {len(positions)} positions to search at depth "
+                  f"{args.depth}, {args.batch} to a task, Stockfish with {args.threads} threads", flush=True)
+            if not answer.get("summary") and not args.no_follow:
+                follow(link, answer["id"], args.report)
+            state = link.json(f"/status/{answer['id']}")["state"]
+            if state != "finished":
+                print(f"the run is {state}; run this command again later to fetch its searches and write the book")
+                return
+            with link.open(f"/book/{answer['id']}", timeout=900) as r:
+                lines = [json.loads(line) for line in r.read().decode().splitlines() if line.strip()]
+        finally:
+            link.close()
+        have = set()
+        if os.path.exists(args.cache):
+            with open(args.cache) as f:
+                have = {line.strip() for line in f}
+        added = 0
+        with open(args.cache, "a") as f:
+            for line in lines:
+                for rec in line["records"]:
+                    text = json.dumps(rec)
+                    bc.add_record(run.done, rec, args.depth)
+                    if text not in have:
+                        f.write(text + "\n")
+                        have.add(text)
+                        added += 1
+        print(f"{added} searches from {len(lines)} positions added to {args.cache}", flush=True)
+        left = [fen for _, fen in run.new if run.judge(fen, None) is None]
+        if left:
+            sys.exit(f"{len(left)} positions still lack a search (a worker's Stockfish failed?); run this again")
+    run.write()
+
+
 def status_main(args):
     link = Link(args)
     try:
@@ -1253,6 +1487,26 @@ def spsa_screen(d, rates, queued, width=24):
     return out
 
 
+def book_screen(d, rates, queued, width=48):
+    """The lines of the live view of one book cleaning run."""
+    done, total = d["positions"], d["total"]
+    out = [d["title"], f"book clean {d['id']}  {d['state']}", "",
+           f"positions  [{bar(done / max(1, total), width)}] {done}/{total}"
+           + (f"  (+{d['in_play']} in play)" if d["state"] == "running" and d["in_play"] else ""),
+           f"searches   {d['searches']}", "",
+           f"{'worker':<18}{'positions':>10}{'share':>8}{'per min':>9}  last seen"]
+    for x in d["workers"]:
+        ago = "-" if x["ago"] is None else ("now" if x["ago"] < 15 else f"{clock(x['ago'])} ago")
+        share = f"{100 * x['games'] / done:.0f}%" if done else "-"
+        rate = f"{rates[x['name']]:.1f}" if x["name"] in rates else "-"
+        out.append(f"{x['name'][:17]:<18}{x['games']:>10}{share:>8}{rate:>9}  {ago}")
+    total_rate = sum(rates.values())
+    if d["state"] == "running" and total_rate > 0:
+        out += ["", f"{total_rate:.1f} positions/min in all; done in {clock(60 * (total - done) / total_rate)}"]
+    out += ["", f"queued behind it: {queued}" if queued else "nothing queued behind it"]
+    return out
+
+
 def watch_main(args):
     """A live view of the running test (or of one test), redrawn in place until Ctrl-C."""
     link, test_id, history, shown = Link(args), args.id, [], None
@@ -1281,7 +1535,7 @@ def watch_main(args):
                     t0, then = history[0]
                     rates = {n: 60 * (g - then.get(n, 0)) / (now - t0) for n, g in history[-1][1].items()} \
                         if now - t0 >= 5 and d["state"] == "running" else {}
-                    lines = (spsa_screen if d.get("kind") == "spsa" else watch_screen)(d, rates, queued)
+                    lines = {"spsa": spsa_screen, "book": book_screen}.get(d.get("kind"), watch_screen)(d, rates, queued)
                 lines.append(time.strftime("%H:%M:%S") + "  (Ctrl-C to leave; the test goes on)")
             except (OSError, ValueError, KeyError) as e:
                 lines = [f"the hub is not answering ({e}); trying again..."]
@@ -1611,10 +1865,79 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     return not gone.is_set()
 
 
+def clean_book(link, test, concurrency, stockfish):
+    """Settle book positions for a bookclean run until the hub says stop. True if it ended, False if the hub went away."""
+    import chess
+    import chess.engine
+    bc = load_bookclean()
+    path = shutil.which(stockfish)
+    if not path:
+        raise RuntimeError(f"no Stockfish at {stockfish!r} (give the worker --stockfish PATH)")
+    params = test["params"]
+    print(f"book clean {test['id']}: depth {params['depth']} on {concurrency} Stockfish processes "
+          f"of {test['threads']} threads", flush=True)
+    over, gone, settled = threading.Event(), threading.Event(), [0]
+
+    def ask(path_, body):
+        for attempt in range(8):
+            if over.is_set():
+                return None
+            try:
+                with link.open(path_, dict(body, test=test["id"])) as r:
+                    return json.load(r)
+            except (OSError, ValueError):
+                time.sleep(5 * (attempt + 1))
+        gone.set()
+        return None
+
+    def thread():
+        try:
+            eng = chess.engine.SimpleEngine.popen_uci(path)
+            eng.configure({"Threads": test["threads"], "Hash": test["hash"]})
+        except Exception as e:
+            print(f"Stockfish would not start ({type(e).__name__}: {e}); one thread fewer", flush=True)
+            return
+        try:
+            while not over.is_set():
+                task = ask("/task", {})
+                if task is None or task.get("stop"):
+                    over.set()
+                    return
+                if "wait" in task:
+                    time.sleep(task["wait"])
+                    continue
+                results = []
+                for pos in task["positions"]:
+                    board = chess.Board(pos["fen"])
+                    moves = [(k, chess.Move.from_uci(u), w) for k, (u, w) in enumerate(pos["moves"])]
+                    known = pos.get("known") or {}
+                    d = {"scores": dict(known.get("scores", {})), "best": known.get("best")}
+                    records = []
+                    bc.settle(board, moves, d, params, bc.make_search(eng, params["depth"], records.append))
+                    results.append({"i": pos["i"], "records": records})
+                answer = ask("/result", {"results": results})
+                settled[0] += len(results)
+                if answer is None or answer.get("stop"):
+                    over.set()
+        finally:
+            eng.quit()
+
+    threads = [threading.Thread(target=thread, daemon=True) for _ in range(concurrency)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(f"book clean {test['id']}: {'hub lost' if gone.is_set() else 'over'}, {settled[0]} positions settled here",
+          flush=True)
+    return not gone.is_set()
+
+
 def work_main(args):
     sprt = load_sprt()
     if not shutil.which("cargo"):
-        sys.exit("cargo is not on the PATH: a worker builds the engine, so it needs a Rust toolchain")
+        print("cargo is not on the PATH: this worker can only take book cleaning runs, not games", flush=True)
+    if not shutil.which(args.stockfish):
+        print(f"no Stockfish at {args.stockfish!r}: this worker cannot take book cleaning runs", flush=True)
     cache = os.path.abspath(os.path.expanduser(args.cache))
     os.makedirs(cache, exist_ok=True)
     link = Link(args)
@@ -1634,7 +1957,10 @@ def work_main(args):
                 continue
             waiting = False
             try:
-                play_test(link, cache, test, args.concurrency, sprt, args.plain_build)
+                if test.get("kind") == "book":
+                    clean_book(link, test, args.book_concurrency or args.concurrency, args.stockfish)
+                else:
+                    play_test(link, cache, test, args.concurrency, sprt, args.plain_build)
             except Exception as e:  # a failed build or download: say so, and leave this test alone
                 print(f"test {test['id']}: {e}", file=sys.stderr, flush=True)
                 failed = test["id"]
@@ -1710,12 +2036,27 @@ def main():
     a.add_argument("--no-follow", action="store_true", help="queue the run and return")
     a.add_argument("--dry-run", action="store_true", help="show the parameters and schedule, send nothing")
 
+    b = sub.add_parser("bookclean", help="run a tools/bookclean.py pass on the workers, then write the book")
+    add_hub_args(b)
+    if os.path.exists(os.path.join(HERE, "bookclean.py")):  # the hub's machine may have only this file and sprt.py
+        load_bookclean().add_args(b)
+    b.add_argument("--threads", type=int, default=1,
+                   help="threads of each worker's Stockfish (default 1: one process a core searches fastest in all)")
+    b.add_argument("--hash", type=int, default=256, help="MB of each worker's Stockfish (default 256)")
+    b.add_argument("--batch", type=int, default=4, help="positions in one task (default 4)")
+    b.add_argument("--lease", type=float, default=1800.0, help="seconds before an unreported position is given out again")
+    b.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")
+    b.add_argument("--no-follow", action="store_true", help="queue the run and return")
+
     w = sub.add_parser("work", help="play games for the hub (runs all the time)")
     add_hub_args(w)
     w.add_argument("--concurrency", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                    help="games at once (default half the logical CPUs)")
     w.add_argument("--name", default=platform.node() or "worker", help="how this worker is listed")
     w.add_argument("--cache", default=os.path.join("~", ".cache", "esper-fleet"), help="builds and downloads")
+    w.add_argument("--stockfish", default="stockfish", help="Stockfish for book cleaning runs (default: on the PATH)")
+    w.add_argument("--book-concurrency", type=int,
+                   help="Stockfish processes at once in a book cleaning run (default --concurrency)")
     w.add_argument("--plain-build", action="store_true",
                    help="build with plain `cargo build --release`, not for this machine's CPU with PGO")
 
@@ -1733,7 +2074,8 @@ def main():
     x.add_argument("id", help="the test's id (or its first characters)")
 
     args = ap.parse_args()
-    {"hub": hub_main, "submit": submit_main, "spsa": spsa_main, "work": work_main, "status": status_main,
+    {"hub": hub_main, "submit": submit_main, "spsa": spsa_main, "bookclean": bookclean_main, "work": work_main,
+     "status": status_main,
      "stop": stop_main, "watch": watch_main}[
         args.command](args)
 
