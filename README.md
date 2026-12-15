@@ -792,8 +792,9 @@ options (names starting with `T_`) only in builds made with `--features tune`.
 Each kind of network has its own profile of values: `BUCKETED` holds the values
 for king-bucketed networks such as `wdl25-400.esprnet` where they differ from the
 defaults in `params!`. The defaults were tuned when Esper used Stockfish's
-network, and `BUCKETED` is still empty, so for now `wdl25-400.esprnet` searches with
-them. Tuning with the embedded network starts from its profile, and the results
+network. `BUCKETED` so far only raises `T_CapSeeMult` to 240, so that captures
+losing more material are still searched; otherwise `wdl25-400.esprnet` searches
+with the defaults. Tuning with the embedded network starts from its profile, and the results
 go into `BUCKETED`.
 Both scripts need python-chess and are adapted from the devilfish project.
 

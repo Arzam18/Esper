@@ -139,7 +139,13 @@ params! {
 /// Values for king-bucketed networks where they differ from the defaults above
 /// (the default network's profile; `tools/spsa.py` tunes it by default). A parameter not listed
 /// keeps its default.
-pub static BUCKETED: &[(&Param, i32)] = &[];
+pub static BUCKETED: &[(&Param, i32)] = &[
+    // Lets the search try a capture that loses more material by SEE, so a
+    // sacrifice such as Nxc4 in suites/losses.epd (HURC5iPl.64) is not pruned
+    // before it is seen to win. +2.3 +/- 5.0 Elo over 4000 games at 100k nodes
+    // with wdl25-400.esprnet.
+    (&T_CapSeeMult, 240),
+];
 
 /// Set a parameter by its UCI name; returns false if there is none of that name.
 pub fn set_by_name(name: &str, value: &str) -> bool {
