@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A/B matches between two Esper commits, played on several machines at once.
+"""A/B matches between two Esper commits, and SPSA tuning, played on several machines at once.
 
 Three parts, all in this file:
 
@@ -48,6 +48,21 @@ More:
 * with --ref-nps N a worker measures its speed with `bench` and scales the time
   control by N over its nodes per second, so a slow machine plays a
   proportionally longer clock. Without it every machine plays --tc as given.
+
+SPSA: `spsa` queues a tuning run of the src/tune.rs parameters of one commit
+on the same hub, played by the same workers (one queue for both kinds):
+
+    mac$    python3 -I tools/fleet.py spsa --via me@vps --commit my-branch \
+                --params T_FutBase,T_LmrBase --pairs 20000 --tc 8+0.08
+
+It is fishtest's asynchronous SPSA: each task a worker takes is a fresh random
+perturbation of the parameters as they stand, a couple of game pairs of theta+
+against theta-, and its result moves them when it is reported (see SpsaRun).
+The starting values are read from src/tune.rs at the commit, in the profile of
+the network the run uses (EvalFile); --start and --c override them per
+parameter, --dry-run shows them. Workers need no `--features tune` build: the
+engine takes the T_ options either way. The summary ends with the values as
+src/tune.rs lines. `status`, `watch` and `stop` work for both kinds.
 
 Safety: a worker builds and runs whatever source the hub hands it, and the
 token is all that stands between the hub and anyone who can connect to it. Keep
@@ -122,7 +137,10 @@ def write_json(path, data):
 # -------------------------------------------------------------------------- hub
 
 class Run:
-    """One test on the hub: what is played, and the tally."""
+    """One SPRT test on the hub: what is played, and the tally."""
+
+    kind = "sprt"
+    KEYS = ("elo0", "elo1", "alpha", "beta", "max_games")
 
     def __init__(self, hub, spec, saved=None):
         self.hub, self.spec, self.sprt = hub, spec, hub.sprt
@@ -160,8 +178,20 @@ class Run:
         """What a worker needs to know to play."""
         s = self.spec
         base_s, inc_s = (float(x) for x in s["tc"].split("+"))
-        return {"id": self.id, "commits": s["commits"], "embeds": s["embeds"], "options": s["options"],
-                "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"], "ref_nps": s["ref_nps"], "stopped": False}
+        return {"id": self.id, "kind": self.kind, "commits": s["commits"], "embeds": s["embeds"],
+                "options": s["options"], "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"],
+                "ref_nps": s["ref_nps"], "stopped": False}
+
+    def resubmit(self, spec):
+        """The same test submitted again: a note, or None if there is nothing more to play."""
+        if self.state in ("queued", "running"):
+            self.spec["max_games"] = spec["max_games"]
+            return "already " + self.state
+        if self.verdict or sum(self.wdl) >= spec["max_games"]:
+            return None
+        self.spec["max_games"] = spec["max_games"]  # stopped by hand, or out of games and now given more
+        self.state, self.ended, self.created = "queued", None, time.time()
+        return f"carrying on after {sum(self.wdl)} games"
 
     def begin(self):
         self.state = "running"
@@ -199,7 +229,7 @@ class Run:
     def data(self):
         """The test's progress as numbers, for `watch`."""
         s, games, now = self.spec, sum(self.wdl), time.monotonic()
-        d = {"id": self.id, "title": self.title(), "state": self.state, "games": games, "max_games": s["max_games"],
+        d = {"id": self.id, "kind": self.kind, "title": self.title(), "state": self.state, "games": games, "max_games": s["max_games"],
              "wdl": self.wdl, "penta": self.penta, "lower": self.lower, "upper": self.upper,
              "elo0": s["elo0"], "elo1": s["elo1"], "verdict": self.verdict, "in_play": 2 * len(self.leases),
              "workers": [{"name": n, "games": self.games_by.get(n, 0),
@@ -274,6 +304,217 @@ class Run:
         return {"stop": self.state != "running"}
 
 
+SPSA_ALPHA, SPSA_GAMMA = 0.602, 0.101
+
+
+class SpsaRun:
+    """One SPSA tuning run on the hub: the parameters as they stand, and the tally.
+
+    Updates are asynchronous, as on fishtest: every task a worker takes is a
+    fresh random perturbation of the parameters as they stand when it is given
+    out, and its result moves them as soon as it comes back. A step is
+    theta += a_k * (W - L) * delta / c_k, with W - L counted in games of the
+    theta+ side, c_k = c / k^0.101 and a_k = a / (A + k)^0.602, where k counts
+    game pairs, A is a tenth of the run's pairs, and c and a are chosen so that
+    c_k and a_k / c_k reach c_end and r_end * c_end at the last pair.
+    """
+
+    kind = "spsa"
+    KEYS = ("params", "pairs", "batch", "r_end", "profile")
+
+    def __init__(self, hub, spec, saved=None):
+        self.hub, self.spec = hub, spec
+        self.id = spec["id"]
+        self.params = spec["params"]  # [{"name", "start", "min", "max", "c_end"}]
+        saved = saved or {}
+        self.theta = saved.get("theta") or {p["name"]: float(p["start"]) for p in self.params}
+        self.pairs_done = saved.get("pairs_done", 0)
+        self.wdl = saved.get("wdl", [0, 0, 0])  # games of the theta+ side
+        self.reasons = saved.get("reasons", {})
+        self.games_by = saved.get("games_by", {})
+        self.history = saved.get("history", [])  # [{"pairs", "theta"}] now and then
+        self.state = saved.get("state", "queued")
+        self.created = saved.get("created", time.time())
+        self.ended = saved.get("ended")
+        self.seen, self.leases = {}, {}  # leases: task -> what was given out
+        self.rng = random.Random()
+        self.started = None
+        self.pairs_at_start = 0
+        n = spec["pairs"]
+        self.A = 0.1 * n
+        self.c0 = {p["name"]: p["c_end"] * n ** SPSA_GAMMA for p in self.params}
+        self.a0 = {p["name"]: spec["r_end"] * p["c_end"] ** 2 * (self.A + n) ** SPSA_ALPHA for p in self.params}
+
+    def save(self):
+        write_json(os.path.join(self.hub.dir, "tests", self.id + ".json"), {
+            "spec": self.spec, "theta": self.theta, "pairs_done": self.pairs_done, "wdl": self.wdl,
+            "reasons": self.reasons, "games_by": self.games_by, "history": self.history, "state": self.state,
+            "created": self.created, "ended": self.ended})
+
+    def title(self):
+        s = self.spec
+        how = f"{s['nodes']} nodes" if s["nodes"] else f"tc {s['tc']}"
+        return f"{self.id}  SPSA {s['names']['engine']}  {len(self.params)} params  {how}"
+
+    def describe(self):
+        s = self.spec
+        base_s, inc_s = (float(x) for x in s["tc"].split("+"))
+        return {"id": self.id, "kind": self.kind, "commits": s["commits"], "embeds": s["embeds"],
+                "options": s["options"], "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"],
+                "ref_nps": s["ref_nps"], "stopped": False}
+
+    def resubmit(self, spec):
+        self.spec["batch"], self.spec["lease"] = spec["batch"], spec["lease"]
+        if self.state in ("queued", "running"):
+            return "already " + self.state
+        if self.pairs_done >= self.spec["pairs"]:
+            return None
+        self.state, self.ended, self.created = "queued", None, time.time()
+        return f"carrying on after {self.pairs_done} pairs"
+
+    def begin(self):
+        self.state = "running"
+        self.started = time.monotonic()
+        self.pairs_at_start = self.pairs_done
+        self.save()
+        print(f"starting {self.title()}", flush=True)
+
+    def end(self, state):
+        self.state, self.ended = state, time.time()
+        self.leases.clear()
+        self.save()
+        print(self.summary(), flush=True)
+
+    def rounded(self):
+        return {p["name"]: int(round(self.theta[p["name"]])) for p in self.params}
+
+    def moved(self, count):
+        """The parameters that moved furthest from their start, measured in c_end."""
+        far = sorted(self.params, key=lambda p: -abs(self.theta[p["name"]] - p["start"]) / p["c_end"])
+        return [p for p in far[:count] if round(self.theta[p["name"]]) != p["start"]]
+
+    def line(self):
+        s, games = self.spec, sum(self.wdl)
+        line = f"pairs {self.pairs_done:5d}/{s['pairs']}"
+        if games:
+            line += (f"  theta+ W {self.wdl[0]} D {self.wdl[1]} L {self.wdl[2]}"
+                     f" ({100 * (self.wdl[0] + 0.5 * self.wdl[1]) / games:.1f}%)")
+        far = self.moved(3)
+        if far:
+            line += "  moved most: " + ", ".join(f"{p['name']} {p['start']}->{self.theta[p['name']]:.1f}" for p in far)
+        if self.state == "running" and self.started is not None:
+            elapsed, played = time.monotonic() - self.started, self.pairs_done - self.pairs_at_start
+            if played and elapsed > 0:
+                rate = played / elapsed
+                line += f"  {120 * rate:.1f} games/min, done in {clock(max(0, s['pairs'] - self.pairs_done) / rate)}"
+            now = time.monotonic()
+            live = sorted(n for n, t in self.seen.items() if now - t < 120)
+            line += f"  workers: {', '.join(live) if live else 'none'}"
+        return line
+
+    def data(self):
+        s, now = self.spec, time.monotonic()
+        k = max(1, self.pairs_done)
+        return {"id": self.id, "kind": self.kind, "title": self.title(), "state": self.state,
+                "pairs": self.pairs_done, "total": s["pairs"], "games": 2 * self.pairs_done,
+                "max_games": 2 * s["pairs"], "wdl": self.wdl,
+                "in_play": 2 * sum(l["pairs"] for l in self.leases.values()),
+                "params": [dict(p, value=self.theta[p["name"]], c_k=self.c0[p["name"]] / k ** SPSA_GAMMA)
+                           for p in self.params],
+                "workers": [{"name": n, "games": self.games_by.get(n, 0),
+                             "ago": round(now - self.seen[n]) if n in self.seen else None}
+                            for n in sorted(set(self.games_by) | set(self.seen))]}
+
+    def summary(self):
+        s, games = self.spec, sum(self.wdl)
+        result = {"finished": "all pairs played", "stopped": "stopped by hand"}.get(self.state, self.state)
+        out = [f"final {self.title()}",
+               f"  {self.pairs_done}/{s['pairs']} pairs ({result})  theta+ W {self.wdl[0]} D {self.wdl[1]} "
+               f"L {self.wdl[2]}",
+               "  terminations: " + ", ".join(f"{k} {v}" for k, v in sorted(self.reasons.items(), key=lambda kv: -kv[1])),
+               "  games by worker: " + ", ".join(f"{n} {g}" for n, g in sorted(self.games_by.items())),
+               f"  {'parameter':<20}{'start':>8}{'now':>10}{'change':>9}{'in c_end':>10}"]
+        for p in self.params:
+            v = self.theta[p["name"]]
+            out.append(f"  {p['name']:<20}{p['start']:>8}{v:>10.1f}{v - p['start']:>+9.1f}"
+                       f"{(v - p['start']) / p['c_end']:>+10.2f}")
+        values, changed = self.rounded(), [p for p in self.params if self.rounded()[p["name"]] != p["start"]]
+        if changed:
+            if s["profile"] == "bucketed":
+                out.append("  for BUCKETED in src/tune.rs:")
+                out += [f"    (&{p['name']}, {values[p['name']]})," for p in changed]
+            else:
+                out.append("  new defaults for params! in src/tune.rs:")
+                out += [f"    {p['name']} = {values[p['name']]}, {p['min']}, {p['max']};" for p in changed]
+            out.append("  as engine options: " + " ".join(f"{p['name']}={values[p['name']]}" for p in changed))
+        forfeits = sum(v for k, v in self.reasons.items() if k.startswith("time forfeit"))
+        if forfeits:
+            out.append(f"  WARNING: {forfeits} games lost on time")
+        return "\n".join(out)
+
+    def take(self, worker):
+        """A task for a worker: {"task", "plus", "minus", "fens"}, {"wait"} or {"stop"}."""
+        self.seen[worker] = now = time.monotonic()
+        if self.state != "running":
+            return {"stop": True}
+        # A task given out and never reported is forgotten: the next one is a fresh perturbation.
+        for t in [t for t, l in self.leases.items() if now - l["at"] > self.spec["lease"]]:
+            del self.leases[t]
+        left = self.spec["pairs"] - self.pairs_done - sum(l["pairs"] for l in self.leases.values())
+        if left <= 0:
+            return {"wait": 5}
+        pairs, k = min(self.spec["batch"], left), self.pairs_done + 1
+        delta, ck, plus, minus = {}, {}, {}, {}
+        for p in self.params:
+            n = p["name"]
+            delta[n] = self.rng.choice((-1, 1))
+            ck[n] = self.c0[n] / k ** SPSA_GAMMA
+            for out, sign in ((plus, 1), (minus, -1)):
+                v = min(max(self.theta[n] + sign * ck[n] * delta[n], p["min"]), p["max"])
+                out[n] = min(int(math.floor(v + self.rng.random())), p["max"])  # rounded at random, unbiased
+        task = secrets.token_hex(8)
+        self.leases[task] = {"at": now, "pairs": pairs, "delta": delta, "ck": ck}
+        openings = self.spec["openings"]
+        return {"task": task, "plus": plus, "minus": minus,
+                "fens": [openings[self.rng.randrange(len(openings))] for _ in range(pairs)]}
+
+    def report(self, worker, r):
+        """A finished task: r = {"task", "scores": [[s1, s2], ...], "why": [...]} (scores of theta+)."""
+        self.seen[worker] = time.monotonic()
+        lease = self.leases.pop(str(r.get("task")), None)
+        if self.state != "running" or lease is None:
+            return {"stop": self.state != "running"}
+        scores = [(float(a), float(b)) for a, b in r["scores"]]
+        if len(scores) != lease["pairs"] or any(x not in (0.0, 0.5, 1.0) for pair in scores for x in pair):
+            return {"stop": False}
+        games = [x for pair in scores for x in pair]
+        wins, losses = games.count(1.0), games.count(0.0)
+        a_k = 1.0 / (self.A + self.pairs_done + 1) ** SPSA_ALPHA
+        for p in self.params:
+            n = p["name"]
+            step = self.a0[n] * a_k * (wins - losses) * lease["delta"][n] / lease["ck"][n]
+            self.theta[n] = min(max(self.theta[n] + step, p["min"]), p["max"])
+        every = max(1, self.spec["pairs"] // 200)
+        before, self.pairs_done = self.pairs_done, self.pairs_done + len(scores)
+        if before // every != self.pairs_done // every:
+            self.history.append({"pairs": self.pairs_done, "theta": {n: round(v, 2) for n, v in self.theta.items()}})
+        self.games_by[worker] = self.games_by.get(worker, 0) + len(games)
+        self.wdl[0] += wins
+        self.wdl[1] += len(games) - wins - losses
+        self.wdl[2] += losses
+        for why in r.get("why", [])[:len(games)]:
+            why = str(why)[:80]
+            self.reasons[why] = self.reasons.get(why, 0) + 1
+        if self.pairs_done >= self.spec["pairs"]:
+            self.end("finished")
+        else:
+            self.save()
+        return {"stop": self.state != "running"}
+
+
+RUN_KINDS = {"sprt": Run, "spsa": SpsaRun}
+
+
 class Hub:
     def __init__(self, directory, sprt):
         self.dir, self.sprt = directory, sprt
@@ -285,7 +526,7 @@ class Hub:
             if name.endswith(".json"):
                 with open(os.path.join(directory, "tests", name)) as f:
                     saved = json.load(f)
-                run = Run(self, saved["spec"], saved)
+                run = RUN_KINDS[saved["spec"].get("kind", "sprt")](self, saved["spec"], saved)
                 if run.state == "running":  # the hub was restarted in the middle of it
                     run.state = "queued"
                 self.runs[run.id] = run
@@ -312,8 +553,11 @@ class Hub:
         return sorted(out)
 
     def submit(self, spec):
-        for key in ("id", "commits", "embeds", "options", "names", "tc", "nodes", "elo0", "elo1", "alpha", "beta",
-                    "max_games", "openings", "ref_nps", "lease"):
+        cls = RUN_KINDS.get(spec.get("kind", "sprt"))
+        if cls is None:
+            return {"error": "unknown kind of test (is the hub's fleet.py older than yours?)"}
+        for key in ("id", "commits", "embeds", "options", "names", "tc", "nodes", "openings", "ref_nps",
+                    "lease") + cls.KEYS:
             if key not in spec:
                 return {"error": f"the test lacks {key}"}
         if not HEX.match(spec["id"] + "0" * 24) or not spec["openings"]:
@@ -324,19 +568,12 @@ class Hub:
         with self.lock:
             run = self.runs.get(spec["id"])
             if run is None:
-                run = self.runs[spec["id"]] = Run(self, spec)
+                run = self.runs[spec["id"]] = cls(self, spec)
                 note = "queued"
-            elif run.state in ("queued", "running"):
-                run.spec["max_games"] = spec["max_games"]
-                note = "already " + run.state
-            elif run.verdict:
-                return {"id": run.id, "note": "already decided", "summary": run.summary()}
-            elif sum(run.wdl) >= spec["max_games"]:
-                return {"id": run.id, "note": "already played to that game limit", "summary": run.summary()}
-            else:  # stopped by hand, or out of games and now given more
-                run.spec["max_games"] = spec["max_games"]
-                run.state, run.ended, run.created = "queued", None, time.time()
-                note = f"carrying on after {sum(run.wdl)} games"
+            else:
+                note = run.resubmit(spec)
+                if note is None:
+                    return {"id": run.id, "note": "already finished", "summary": run.summary()}
             run.save()
             self.current()
             return {"id": run.id, "note": note}
@@ -678,37 +915,36 @@ def source_of(sha, embed, files):
     return out.getvalue(), embeds
 
 
-def make_spec(args):
-    """The test as the hub stores it, and the local files it refers to: {(kind, name): path or bytes}."""
+def add_commit(ref, args, files, commits, embeds, side):
+    """Resolve a commit and pack its source into `files`; its full hash."""
+    sha = git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    commits[side] = sha
+    if sha not in embeds:
+        files[("src", sha)], embeds[sha] = source_of(sha, args.embed or ["next.esprnet"], files)
+    return sha
+
+
+def engine_options(pairs, files):
+    """UCI options from NAME=VALUE strings; a value @FILE becomes a file sent on to the workers."""
+    o = {"Threads": 1, "Hash": 16}
+    for kv in pairs:
+        if "=" not in kv:
+            sys.exit(f"option {kv!r}: expected NAME=VALUE")
+        k, v = kv.split("=", 1)
+        if v.startswith("@"):
+            path = os.path.abspath(os.path.expanduser(v[1:]))
+            if not os.path.isfile(path):
+                sys.exit(f"option {k}: no file {path}")
+            digest = sha256_file(path)
+            files[("blob", digest)] = path
+            v = {"file": digest, "name": os.path.basename(path)}
+        o[k] = v
+    return o
+
+
+def load_openings(args):
     if "+" not in args.tc:
         sys.exit("--tc is base+increment, as in 8+0.08")
-    files, commits, embeds = {}, {}, {}
-    for side in ("new", "base"):
-        sha = git("rev-parse", "--verify", f"{getattr(args, side)}^{{commit}}")
-        commits[side] = sha
-        if sha in embeds:
-            continue
-        files[("src", sha)], embeds[sha] = source_of(sha, args.embed or ["next.esprnet"], files)
-
-    def opts(extra):
-        o = {"Threads": 1, "Hash": 16}
-        for kv in args.option + extra:
-            if "=" not in kv:
-                sys.exit(f"option {kv!r}: expected NAME=VALUE")
-            k, v = kv.split("=", 1)
-            if v.startswith("@"):
-                path = os.path.abspath(os.path.expanduser(v[1:]))
-                if not os.path.isfile(path):
-                    sys.exit(f"option {k}: no file {path}")
-                digest = sha256_file(path)
-                files[("blob", digest)] = path
-                v = {"file": digest, "name": os.path.basename(path)}
-            o[k] = v
-        return o
-
-    options = {"new": opts(args.new_option), "base": opts(args.base_option)}
-    if commits["new"] == commits["base"] and options["new"] == options["base"]:
-        sys.exit("new and base are the same commit with the same options: nothing to compare")
     path = args.openings or os.path.join(HERE, "openings.txt")
     if not os.path.exists(path):
         sys.exit(f"no openings file {path}: give --openings FILE (one FEN per line; "
@@ -716,6 +952,19 @@ def make_spec(args):
     with open(path) as f:
         openings = [l.strip() for l in f if l.strip() and not l.startswith("#")]
     random.Random(args.seed).shuffle(openings)
+    return openings
+
+
+def make_spec(args):
+    """The test as the hub stores it, and the local files it refers to: {(kind, name): path or bytes}."""
+    openings = load_openings(args)
+    files, commits, embeds = {}, {}, {}
+    for side in ("new", "base"):
+        add_commit(getattr(args, side), args, files, commits, embeds, side)
+    options = {side: engine_options(args.option + extra, files)
+               for side, extra in (("new", args.new_option), ("base", args.base_option))}
+    if commits["new"] == commits["base"] and options["new"] == options["base"]:
+        sys.exit("new and base are the same commit with the same options: nothing to compare")
 
     def label(side):
         extra = {k: (v["name"] if isinstance(v, dict) else v) for k, v in options[side].items()
@@ -728,6 +977,102 @@ def make_spec(args):
     test_id = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
     spec = dict(signature, id=test_id, names={"new": label("new"), "base": label("base")},
                 max_games=args.max_games, lease=args.lease)
+    return spec, files
+
+
+TUNE_PARAM = re.compile(r"^\s*(T_\w+)\s*=\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*;", re.M)
+TUNE_BUCKETED = re.compile(r"\(\s*&\s*(T_\w+)\s*,\s*(-?\d+)\s*\)")
+
+
+def profile_of(eval_file):
+    """The parameter profile (src/tune.rs) a network loaded with this EvalFile value gets."""
+    if eval_file is None or eval_file in ("", "<embedded>", "<default>", "<next>"):
+        return "bucketed"
+    if eval_file == "<stockfish>":
+        return "default"
+    name = eval_file["name"] if isinstance(eval_file, dict) else eval_file
+    return "default" if name.lower().endswith(".nnue") else "bucketed"
+
+
+def tunables_in_source(sha, profile):
+    """{name: (start, min, max)} from src/tune.rs at a commit, with the profile's values."""
+    text = git("show", f"{sha}:src/tune.rs")
+    found = {m.group(1): [int(m.group(2)), int(m.group(3)), int(m.group(4))] for m in TUNE_PARAM.finditer(text)}
+    if not found:
+        sys.exit(f"found no parameters in src/tune.rs at {sha[:10]}")
+    if profile == "bucketed":
+        table = re.search(r"static BUCKETED[^=]*=\s*&\[(.*?)\];", text, re.S)
+        for m in TUNE_BUCKETED.finditer(table.group(1) if table else ""):
+            if m.group(1) in found:
+                lo, hi = found[m.group(1)][1:]
+                found[m.group(1)][0] = min(max(int(m.group(2)), lo), hi)
+    return {n: tuple(v) for n, v in found.items()}
+
+
+def tunables_of_engine(path, eval_file):
+    """{name: (start, min, max)} as a build with `--features tune` lists them."""
+    pre = f"setoption name EvalFile value {eval_file}\n" if eval_file else ""
+    out = subprocess.run([path], input=pre + "uci\nquit\n", capture_output=True, text=True, timeout=60).stdout
+    found = {}
+    for line in out.splitlines():
+        t = line.split()
+        if len(t) >= 11 and t[0] == "option" and t[2].startswith("T_") and t[4] == "spin":
+            found[t[2]] = (int(t[6]), int(t[8]), int(t[10]))
+    if not found:
+        sys.exit(f"{path} lists no T_ options: build it with `cargo build --release --features tune`")
+    return found
+
+
+def make_spsa_spec(args):
+    """An SPSA run as the hub stores it, and the local files it refers to."""
+    openings = load_openings(args)
+    files, commits, embeds = {}, {}, {}
+    sha = add_commit(args.commit, args, files, commits, embeds, "engine")
+    options = {"engine": engine_options(args.option, files)}
+    if any(k.startswith("T_") for k in options["engine"]):
+        sys.exit("set starting values with --start NAME=VALUE, not --option")
+    eval_file = options["engine"].get("EvalFile")
+    profile = profile_of(eval_file)
+    if args.tunables_from:
+        local = eval_file
+        if isinstance(eval_file, dict):
+            local = next(path for (kind, name), path in files.items() if name == eval_file["file"])
+        tun = tunables_of_engine(args.tunables_from, local)
+    else:
+        tun = tunables_in_source(sha, profile)
+    names = [n for n in args.params.split(",") if n] if args.params else list(tun)
+    unknown = [n for n in names if n not in tun]
+    if unknown:
+        sys.exit(f"no such parameter: {', '.join(unknown)}; there are {', '.join(tun)}")
+
+    def pairs_of(items, what):
+        out = {}
+        for kv in items:
+            if "=" not in kv:
+                sys.exit(f"--{what} {kv!r}: expected NAME=VALUE")
+            n, v = kv.split("=", 1)
+            if n not in names:
+                sys.exit(f"--{what} {n}: not one of the parameters being tuned")
+            out[n] = float(v)
+        return out
+
+    starts, cs = pairs_of(args.start, "start"), pairs_of(args.c, "c")
+    params = []
+    for n in names:
+        start, lo, hi = tun[n]
+        start = int(round(starts.get(n, start)))
+        if not lo <= start <= hi:
+            sys.exit(f"{n}: start {start} is outside [{lo}, {hi}]")
+        c_end = cs.get(n, max(1.0, args.c_frac * (hi - lo)))
+        params.append({"name": n, "start": start, "min": lo, "max": hi, "c_end": c_end})
+    signature = {"kind": "spsa", "commits": commits, "embeds": embeds, "options": options, "tc": args.tc,
+                 "nodes": args.nodes, "openings": openings, "ref_nps": args.ref_nps, "params": params,
+                 "pairs": args.pairs, "r_end": args.r_end, "profile": profile}
+    run_id = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
+    extra = {k: (v["name"] if isinstance(v, dict) else v) for k, v in options["engine"].items()
+             if k not in ("Threads", "Hash")}
+    name = f"{args.commit}@{sha[:8]}" + (f" {extra}" if extra else "")
+    spec = dict(signature, id=run_id, names={"engine": name}, batch=args.batch, lease=args.lease)
     return spec, files
 
 
@@ -754,25 +1099,56 @@ def follow(link, test_id, every):
         print(f"\nno longer watching; the test carries on. See it with `status`, end it with `stop {test_id}`.")
 
 
+def send_spec(link, spec, files):
+    """Upload what the hub lacks, then queue the test; the hub's answer."""
+    missing = link.json("/have", {"files": [list(k) for k in files]})["missing"]
+    for kind, name in missing:
+        source = files[(kind, name)]
+        size = len(source) if isinstance(source, bytes) else os.path.getsize(source)
+        print(f"uploading {kind} {name[:12]} ({size / 1e6:.1f} MB)...", flush=True)
+        link.upload(f"/{kind}/{name}", source)
+    answer = link.json("/submit", {"spec": spec})
+    if answer.get("error"):
+        sys.exit("the hub refused the test: " + answer["error"])
+    return answer
+
+
 def submit_main(args):
     spec, files = make_spec(args)
     link = Link(args)
     try:
-        missing = link.json("/have", {"files": [list(k) for k in files]})["missing"]
-        for kind, name in missing:
-            source = files[(kind, name)]
-            size = len(source) if isinstance(source, bytes) else os.path.getsize(source)
-            print(f"uploading {kind} {name[:12]} ({size / 1e6:.1f} MB)...", flush=True)
-            link.upload(f"/{kind}/{name}", source)
-        answer = link.json("/submit", {"spec": spec})
-        if answer.get("error"):
-            sys.exit("the hub refused the test: " + answer["error"])
+        answer = send_spec(link, spec, files)
         s = spec
         how = "nodes %d" % s["nodes"] if s["nodes"] else "tc " + s["tc"]
         print(f"test {answer['id']}: {answer['note']}\n  new  {s['names']['new']}\n  base {s['names']['base']}\n  "
               f"{how}, {len(s['openings'])} openings, "
               f"SPRT elo0={s['elo0']} elo1={s['elo1']} alpha={s['alpha']} beta={s['beta']}, "
               f"at most {s['max_games']} games", flush=True)
+        if answer.get("summary"):
+            print(answer["summary"])
+        elif not args.no_follow:
+            follow(link, answer["id"], args.report)
+    finally:
+        link.close()
+
+
+def spsa_main(args):
+    spec, files = make_spsa_spec(args)
+    if args.dry_run:
+        for p in spec["params"]:
+            print(f"{p['name']:<20} start {p['start']:>6}  range [{p['min']}, {p['max']}]  c_end {p['c_end']:g}")
+        print(f"profile {spec['profile']}, {spec['pairs']} pairs in tasks of {spec['batch']}, r_end {spec['r_end']}")
+        return
+    link = Link(args)
+    try:
+        answer = send_spec(link, spec, files)
+        s = spec
+        how = "nodes %d" % s["nodes"] if s["nodes"] else "tc " + s["tc"]
+        print(f"SPSA run {answer['id']}: {answer['note']}\n  engine {s['names']['engine']} "
+              f"({s['profile']} profile)\n  {len(s['params'])} parameters: "
+              + ", ".join(p["name"] for p in s["params"])
+              + f"\n  {how}, {s['pairs']} pairs ({2 * s['pairs']} games) in tasks of {s['batch']} pairs, "
+              f"r_end {s['r_end']}", flush=True)
         if answer.get("summary"):
             print(answer["summary"])
         elif not args.no_follow:
@@ -839,6 +1215,37 @@ def watch_screen(d, rates, queued, width=48):
     return out
 
 
+def spsa_screen(d, rates, queued, width=24):
+    """The lines of the live view of one SPSA run."""
+    pairs, total, (w, dr, l) = d["pairs"], d["total"], d["wdl"]
+    out = [d["title"], f"SPSA run {d['id']}  {d['state']}", "",
+           f"pairs  [{bar(pairs / max(1, total), 48)}] {pairs}/{total}"
+           + (f"  (+{d['in_play']} games in play)" if d["state"] == "running" and d["in_play"] else "")]
+    if w + dr + l:
+        out.append(f"theta+ W/D/L  {w} / {dr} / {l}     score {100 * (w + 0.5 * dr) / (w + dr + l):.1f}%"
+                   f"     draws {100 * dr / (w + dr + l):.0f}%")
+    out += ["", f"{'parameter':<20}{'start':>7}{'now':>9}{'c_k':>7}  {'range (| start, O now)':<{width + 2}}  change"]
+    for p in d["params"]:
+        cells = ["-"] * width
+        span = max(1, p["max"] - p["min"])
+        cells[min(width - 1, max(0, round((p["start"] - p["min"]) / span * (width - 1))))] = "|"
+        cells[min(width - 1, max(0, round((p["value"] - p["min"]) / span * (width - 1))))] = "O"
+        change = p["value"] - p["start"]
+        out.append(f"{p['name'][:19]:<20}{p['start']:>7}{p['value']:>9.1f}{p['c_k']:>7.1f}  [{''.join(cells)}]"
+                   f"  {change:+.1f} ({change / p['c_end']:+.2f} c_end)")
+    total_rate = sum(rates.values())
+    out += ["", f"{'worker':<18}{'games':>8}{'share':>8}{'games/min':>11}  last seen"]
+    for x in d["workers"]:
+        ago = "-" if x["ago"] is None else ("now" if x["ago"] < 15 else f"{clock(x['ago'])} ago")
+        share = f"{100 * x['games'] / d['games']:.0f}%" if d["games"] else "-"
+        rate = f"{rates[x['name']]:.0f}" if x["name"] in rates else "-"
+        out.append(f"{x['name'][:17]:<18}{x['games']:>8}{share:>8}{rate:>11}  {ago}")
+    if d["state"] == "running" and total_rate > 0:
+        out += ["", f"{total_rate:.0f} games/min in all; done in {clock(60 * max(0, d['max_games'] - d['games']) / total_rate)}"]
+    out += ["", f"queued behind it: {queued}" if queued else "nothing queued behind it"]
+    return out
+
+
 def watch_main(args):
     """A live view of the running test (or of one test), redrawn in place until Ctrl-C."""
     link, test_id, history, shown = Link(args), args.id, [], None
@@ -867,7 +1274,7 @@ def watch_main(args):
                     t0, then = history[0]
                     rates = {n: 60 * (g - then.get(n, 0)) / (now - t0) for n, g in history[-1][1].items()} \
                         if now - t0 >= 5 and d["state"] == "running" else {}
-                    lines = watch_screen(d, rates, queued)
+                    lines = (spsa_screen if d.get("kind") == "spsa" else watch_screen)(d, rates, queued)
                 lines.append(time.strftime("%H:%M:%S") + "  (Ctrl-C to leave; the test goes on)")
             except (OSError, ValueError, KeyError) as e:
                 lines = [f"the hub is not answering ({e}); trying again..."]
@@ -1051,14 +1458,25 @@ def bench_nps(engine):
     return best
 
 
+def set_tunables(player, values):
+    """Set T_ parameters with raw setoption lines: a build without `--features tune` takes
+    them but does not list them, and python-chess refuses to configure an unlisted option.
+    Queued on the engine's event loop, so they reach it before the next search."""
+    proto = player.engine.protocol
+    for name, value in values.items():
+        proto.loop.call_soon_threadsafe(proto.send_line, f"setoption name {name} value {int(value)}")
+
+
 def play_test(link, cache, test, concurrency, sprt, plain=False):
     """Play pairs of one test until the hub says stop. True if it ended, False if the hub went away."""
+    spsa = test.get("kind", "sprt") == "spsa"
+    sides = ("engine",) if spsa else ("new", "base")
     engines = {}
-    for side in ("new", "base"):
+    for side in sides:
         nets = [v["file"] for k, v in test["options"][side].items() if isinstance(v, dict) and k == "EvalFile"]
         engines[side] = build(link, cache, test["commits"][side], test["embeds"][test["commits"][side]], nets, plain)
     options = {}
-    for side in ("new", "base"):
+    for side in sides:
         options[side] = {k: (blob(link, cache, v["file"]) if isinstance(v, dict) else v)
                          for k, v in test["options"][side].items()}
     # Run each engine once before the threads all start it together: the first
@@ -1070,13 +1488,13 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
             print(f"warm-up of {engine} failed: {e}", flush=True)
     base_s, inc_s, nodes = test["base_s"], test["inc_s"], test["nodes"]
     if test.get("ref_nps") and not nodes:
-        nps = bench_nps(engines["base"])
+        nps = bench_nps(engines[sides[-1]])
         if nps:
             factor = min(max(test["ref_nps"] / nps, 0.25), 8.0)
             base_s, inc_s = base_s * factor, inc_s * factor
             print(f"bench {nps} nps: time control scaled by {factor:.2f} to {base_s:.2f}+{inc_s:.3f}", flush=True)
     what = f"{nodes} nodes a move" if nodes else f"{base_s:g}+{inc_s:g}"
-    print(f"test {test['id']}: playing {what} on {concurrency} threads", flush=True)
+    print(f"{'SPSA run' if spsa else 'test'} {test['id']}: playing {what} on {concurrency} threads", flush=True)
     over, gone, played = threading.Event(), threading.Event(), [0]
 
     def ask(path, body):
@@ -1092,11 +1510,13 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
         gone.set()
         return None
 
-    def thread():
-        new, base = sprt.Player(engines["new"], options["new"]), sprt.Player(engines["base"], options["base"])
-        # An engine can be slow to start (a virus scanner reading a new binary, a busy
-        # machine); a start that timed out must not cost this thread for the whole test.
-        for player in (new, base):
+    def start(players):
+        """Start the engines; False if one would not.
+
+        An engine can be slow to start (a virus scanner reading a new binary, a busy
+        machine); a start that timed out must not cost this thread for the whole test.
+        """
+        for player in players:
             for attempt in range(6):
                 try:
                     player.start()
@@ -1108,8 +1528,49 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
                         pass
                     if attempt == 5 or over.is_set():
                         print(f"an engine would not start ({type(e).__name__}: {e}); one thread fewer", flush=True)
-                        return
+                        return False
                     time.sleep(5 * (attempt + 1))
+        return True
+
+    def spsa_thread():
+        plus, minus = (sprt.Player(engines["engine"], options["engine"]) for _ in range(2))
+        if not start((plus, minus)):
+            return
+        try:
+            while not over.is_set():
+                task = ask("/task", {})
+                if task is None or task.get("stop"):
+                    over.set()
+                    return
+                if "wait" in task:
+                    time.sleep(task["wait"])
+                    continue
+                scores, whys = [], []
+                for fen in task["fens"]:
+                    pair = []
+                    for white, black in ((plus, minus), (minus, plus)):
+                        # Set before every game: an engine that failed is restarted with its defaults.
+                        set_tunables(plus, task["plus"])
+                        set_tunables(minus, task["minus"])
+                        r, why = sprt.play_game(fen, white, black, base_s, inc_s, nodes=nodes)
+                        score = r if white is plus else 1.0 - r
+                        if why.startswith(("time forfeit", "engine error", "illegal")):
+                            why += " (theta-)" if score == 1.0 else " (theta+)"
+                        pair.append(score)
+                        whys.append(why)
+                    scores.append(pair)
+                answer = ask("/result", {"task": task["task"], "scores": scores, "why": whys})
+                played[0] += 2 * len(scores)
+                if answer is None or answer.get("stop"):
+                    over.set()
+        finally:
+            plus.quit()
+            minus.quit()
+
+    def thread():
+        new, base = sprt.Player(engines["new"], options["new"]), sprt.Player(engines["base"], options["base"])
+        if not start((new, base)):
+            return
         try:
             while not over.is_set():
                 task = ask("/task", {})
@@ -1133,7 +1594,7 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
             new.quit()
             base.quit()
 
-    threads = [threading.Thread(target=thread, daemon=True) for _ in range(concurrency)]
+    threads = [threading.Thread(target=spsa_thread if spsa else thread, daemon=True) for _ in range(concurrency)]
     for t in threads:
         t.start()
     for t in threads:
@@ -1216,6 +1677,32 @@ def main():
     s.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")
     s.add_argument("--no-follow", action="store_true", help="queue the test and return")
 
+    a = sub.add_parser("spsa", help="start an SPSA tuning run of the src/tune.rs parameters of one commit")
+    add_hub_args(a)
+    a.add_argument("--commit", default="HEAD", help="commit to tune (branch, tag or hash; default HEAD)")
+    a.add_argument("--tc", default="8+0.08", help="base+increment in seconds (default 8+0.08)")
+    a.add_argument("--nodes", type=int, help="search this many nodes per move instead of using a clock")
+    a.add_argument("--pairs", type=int, default=10000, help="game pairs in all (default 10000)")
+    a.add_argument("--batch", type=int, default=2, help="game pairs in one task, played in a row by one thread")
+    a.add_argument("--params", default="", help="comma-separated parameters to tune (default all)")
+    a.add_argument("--start", action="append", default=[], help="NAME=VALUE: start here, not at the default")
+    a.add_argument("--c", action="append", default=[], help="NAME=VALUE: this parameter's c_end")
+    a.add_argument("--c-frac", type=float, default=0.05,
+                   help="c_end (the last perturbation) as a fraction of each parameter's range (default 0.05)")
+    a.add_argument("--r-end", type=float, default=0.002,
+                   help="a_end / c_end^2, as fishtest's R_end: the last step is r_end * c_end per game won")
+    a.add_argument("--tunables-from", metavar="ENGINE",
+                   help="read the parameters from this build with --features tune, not from src/tune.rs")
+    a.add_argument("--openings", help="file with one FEN per line (default tools/openings.txt)")
+    a.add_argument("--seed", type=int, default=1)
+    a.add_argument("--option", action="append", default=[], help="NAME=VALUE for the engine (@FILE sends a file)")
+    a.add_argument("--embed", action="append", help="Git LFS file the build embeds (default next.esprnet)")
+    a.add_argument("--ref-nps", type=int, help="scale each worker's time control by this over its bench nps")
+    a.add_argument("--lease", type=float, default=900.0, help="seconds before an unreported task is dropped")
+    a.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")
+    a.add_argument("--no-follow", action="store_true", help="queue the run and return")
+    a.add_argument("--dry-run", action="store_true", help="show the parameters and schedule, send nothing")
+
     w = sub.add_parser("work", help="play games for the hub (runs all the time)")
     add_hub_args(w)
     w.add_argument("--concurrency", type=int, default=max(1, (os.cpu_count() or 2) // 2),
@@ -1239,8 +1726,8 @@ def main():
     x.add_argument("id", help="the test's id (or its first characters)")
 
     args = ap.parse_args()
-    {"hub": hub_main, "submit": submit_main, "work": work_main, "status": status_main, "stop": stop_main,
-     "watch": watch_main}[
+    {"hub": hub_main, "submit": submit_main, "spsa": spsa_main, "work": work_main, "status": status_main,
+     "stop": stop_main, "watch": watch_main}[
         args.command](args)
 
 

@@ -778,6 +778,17 @@ them. Tuning with the embedded network starts from its profile, and the results
 go into `BUCKETED`.
 Both scripts need python-chess and are adapted from the devilfish project.
 
+`tools/fleet.py spsa` runs the same tuning on the fleet's hub and workers,
+queued with the SPRT tests. Updates are asynchronous, as on fishtest: each task
+is a fresh perturbation of the parameters as they stand, and its result moves
+them when it comes back. Starting values come from `src/tune.rs` at the commit,
+in the profile of the network the run uses; the summary prints the tuned values
+as lines for `src/tune.rs`, and `watch` shows each parameter moving:
+
+```bash
+python3 -I tools/fleet.py spsa --via me@vps --commit my-branch --params T_FutBase,T_LmrBase --pairs 20000
+```
+
 `tools/calibrate.py` rates the weakened levels of `src/strength.rs` against
 Stockfish's `UCI_Elo` (it needs python-chess and a Stockfish binary):
 
