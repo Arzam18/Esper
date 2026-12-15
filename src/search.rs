@@ -3604,7 +3604,7 @@ impl Searcher {
                 let mut alpha = (avg as i64 - delta as i64).max(-INF as i64) as i32;
                 let mut beta = (avg as i64 + delta as i64).min(INF as i64) as i32;
                 let mut fail_highs = 0;
-                let mut failed_high: Option<(Move, Move)> = None;
+                let mut failed_high: Option<(Move, Move, i32)> = None;
                 let score = loop {
                     for rs in &mut self.root_stats {
                         if !self.root_excluded.contains(&rs.mv) {
@@ -3642,7 +3642,7 @@ impl Searcher {
                         // It also becomes the move to play if the re-search is cut short
                         // (Stockfish sorts it to the front before checking for a stop).
                         if pv_idx == 0 && self.pv_len[0] > 0 {
-                            failed_high = Some((self.pv[0][0], if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE }));
+                            failed_high = Some((self.pv[0][0], if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE }, s));
                         }
                     } else {
                         break s;
@@ -3659,9 +3659,28 @@ impl Searcher {
                     if pv_idx == 0 && self.completed_depth > 0 && self.pv_len[0] > 0 {
                         self.best_move = self.pv[0][0];
                         self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
-                    } else if let Some((m, reply)) = failed_high {
+                        if self.best_pv.first() != Some(&self.best_move) {
+                            let mv = self.best_move;
+                            if let Some(rs) = self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF) {
+                                self.best_score = rs.score;
+                            }
+                            self.best_pv.clear();
+                            self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
+                        }
+                    } else if let Some((m, reply, s)) = failed_high {
                         self.best_move = m;
                         self.ponder_move = reply;
+                        // The thread vote reads best_pv, so it must name the move this
+                        // thread would play (Stockfish votes with rootMoves[0], which the
+                        // fail-high move already leads), scored at its lower bound.
+                        if self.completed_depth > 0 && self.best_pv.first() != Some(&m) {
+                            self.best_score = s;
+                            self.best_pv.clear();
+                            self.best_pv.push(m);
+                            if !reply.is_none() {
+                                self.best_pv.push(reply);
+                            }
+                        }
                     }
                     break;
                 }
