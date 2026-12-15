@@ -4,6 +4,8 @@
     python3 tools/bookclean.py                         # reach 1/1000, depth 20
     python3 tools/bookclean.py --reach 0.0001          # go deeper into the book
     python3 tools/bookclean.py --count                 # only count the positions
+    python3 tools/bookclean.py --no-search             # write the book from the cache so far
+    python3 tools/bookclean.py --seed games/*.pgn      # and every position the bot met
     python3 tools/bookclean.py --stockfish /usr/bin/stockfish --threads 16
 
 The book was checked once with the engine's own 40,000-node search, which let
@@ -19,15 +21,16 @@ since the opponent can play anything (1.d4 Nf6 2.Bf4 matters even though the
 book's own White hardly ever plays it), half by weight and half evenly. It
 stops where a line is reached less often than --reach.
 
-In every position reached with the engine to move, Stockfish searches the whole position to --depth
-for the best move, and every book move to the same depth. A book move is
-given weight 0, which the engine never plays, if it scores --margin
-centipawns or more below the best move (--early-margin in the first
---early-plies plies), or if it scores --floor or less and some move is at least
---floor-gap better. Every book move is judged, not only the ones above
---min-weight today, because taking out the heaviest move can lift a light one
-over the line. A position whose moves all go keeps no book moves, and the
-engine searches it. Nothing else in the book changes.
+In every position reached with the engine to move, Stockfish searches the
+whole position to --depth for the best move, and the moves the engine may play
+to the same depth. A book move is given weight 0, which the engine does not
+play while a heavier move is stored, if it scores --margin centipawns or more below the best move
+(--early-margin in the first --early-plies plies), or if it scores --floor or
+less and some move is at least --floor-gap better. Taking out the heaviest
+moves can lift a light one over --min-weight, so the moves that become
+playable are searched and judged in turn. A position whose moves all go is taken
+out of the book (a lone weight-0 move would still be played), and the engine
+searches it. Nothing else in the book changes.
 
 Scores are kept in --cache (one JSON line a position, later lines adding to
 earlier ones), so the pass can be stopped and started again, and a later pass
@@ -39,7 +42,7 @@ python-chess.
 import argparse, json, os, struct, sys, time
 from collections import defaultdict
 
-import chess, chess.engine, chess.polyglot
+import chess, chess.engine, chess.pgn, chess.polyglot
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -111,6 +114,21 @@ def walk(entries, by_key, reach, min_weight):
     return sorted((p, fen) for p, fen, ours in best.values() if ours)[::-1]
 
 
+def seeded(paths, entries, by_key):
+    """Every book position along the games in these PGN files: [fen]."""
+    fens = []
+    for path in paths:
+        with open(path, errors="replace") as f:
+            while (game := chess.pgn.read_game(f)) is not None:
+                board = game.board()
+                for m in game.mainline_moves():
+                    if not book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
+                        break
+                    fens.append(board.fen())
+                    board.push(m)
+    return list(dict.fromkeys(fens))
+
+
 def ply(board):
     return 2 * (board.fullmove_number - 1) + (board.turn == chess.BLACK)
 
@@ -130,19 +148,29 @@ def main():
     ap.add_argument("--depth", type=int, default=20)
     ap.add_argument("--reach", type=float, default=0.001)
     ap.add_argument("--margin", type=int, default=50, help="centipawns below the best that removes a move")
-    ap.add_argument("--early-margin", type=int, default=25, help="--margin in the first --early-plies plies")
+    ap.add_argument("--early-margin", type=int, default=50, help="--margin in the first --early-plies plies")
     ap.add_argument("--early-plies", type=int, default=20)
     ap.add_argument("--floor", type=int, default=-60, help="a move scoring this or less goes if ...")
     ap.add_argument("--floor-gap", type=int, default=15, help="... some move is at least this much better")
     ap.add_argument("--min-weight", type=int, default=10, help="the engine's BookMinWeight")
     ap.add_argument("--limit", type=int, default=0, help="search at most this many new positions (for a test)")
+    ap.add_argument("--seed", nargs="*", default=[], metavar="PGN",
+                    help="also judge every book position along these games, however rarely reached")
+    ap.add_argument("--no-search", action="store_true",
+                    help="search nothing: judge only the positions already in --cache, and write --out")
     ap.add_argument("--count", action="store_true", help="count the positions to search, then stop")
     args = ap.parse_args()
 
     entries, by_key = read_book(args.book)
     todo = walk(entries, by_key, args.reach, args.min_weight)
+    if args.seed:
+        have = {fen for _, fen in todo}
+        extra = [(0.0, fen) for fen in seeded(args.seed, entries, by_key) if fen not in have]
+        print(f"{len(extra)} more positions from the games in {len(args.seed)} PGN files", flush=True)
+        todo = extra + todo
 
-    # fen -> {"scores": {uci: centipawns for the side to move}, "best": [uci, cp]};
+    # fen -> {"scores": {uci: centipawns for the side to move}, "best": [uci, cp]}, the
+    # best move scored in the same search as the book moves (a lone search scores differently);
     # a cached line counts only at this depth or more, and later lines add to earlier ones.
     done = defaultdict(lambda: {"scores": {}, "best": None})
     if os.path.exists(args.cache):
@@ -154,79 +182,93 @@ def main():
                 if r.get("best"):
                     d["best"] = r["best"]
 
-    def missing(fen):
+    def judge(fen, search):
+        """Settle one position: [(entry index, move, score, best)] to remove,
+        or None if it needs a search and `search` is None. `search(board, need_best,
+        moves)` scores the moves and the best move into done[fen]."""
         board = chess.Board(fen)
-        d = done.get(fen) or {"scores": {}, "best": None}
-        moves = [m for _, m, _ in book_moves(board, entries, by_key[chess.polyglot.zobrist_hash(board)])]
-        return board, d["best"] is None, [m for m in moves if m.uci() not in d["scores"]]
+        d = done[fen]
+        moves = book_moves(board, entries, by_key[chess.polyglot.zobrist_hash(board)])
+        margin = args.early_margin if ply(board) < args.early_plies else args.margin
+        gone = []
+        while True:
+            left = [x for x in moves if all(x[0] != g[0] for g in gone)]
+            play = playable(left, args.min_weight)
+            need = [m for _, m, _ in play if m.uci() not in d["scores"]]
+            if d["best"] is None or need or d["best"][0] not in d["scores"]:
+                if search is None:
+                    return None
+                search(board, d["best"] is None, [m for _, m, _ in play])
+            top = max([d["scores"][d["best"][0]]] + [d["scores"][m.uci()] for _, m, _ in play])
+            out = [(i, m, d["scores"][m.uci()], top) for i, m, _ in play
+                   if top - d["scores"][m.uci()] >= margin
+                   or (d["scores"][m.uci()] <= args.floor and top - d["scores"][m.uci()] >= args.floor_gap)]
+            if not out:
+                return gone
+            gone += out
 
-    new = []
-    for p, fen in todo:
-        board, need_best, need = missing(fen)
-        if need_best or need:
-            new.append((p, fen))
+    new = [(p, fen) for p, fen in todo if judge(fen, None) is None]
     print(f"{len(entries)} book entries; {len(todo)} positions reached at least {args.reach:g} of the time; "
           f"{len(new)} need searching", flush=True)
     if args.count:
         return
+    if args.no_search:
+        new = []
     if args.limit:
         new = new[:args.limit]
     if new:
         eng = chess.engine.SimpleEngine.popen_uci(args.stockfish)
         eng.configure({"Threads": args.threads, "Hash": args.hash})
         name = eng.id.get("name", "stockfish").lower()
+        cache = open(args.cache, "a")
+
+        def search(board, need_best, moves):
+            """Find the best move if need be, then score it and `moves` in one
+            search, so that their scores compare."""
+            fen = board.fen()
+            rec = {"fen": fen, "depth": args.depth, "engine": name, "scores": {}}
+            if need_best:
+                info = eng.analyse(board, chess.engine.Limit(depth=args.depth))
+                rec["best"] = [info["pv"][0].uci(), cp(info)]
+            best = chess.Move.from_uci(rec.get("best", done[fen]["best"])[0])
+            moves = moves + [best] * (best not in moves)
+            infos = eng.analyse(board, chess.engine.Limit(depth=args.depth), multipv=len(moves), root_moves=moves)
+            rec["scores"] = {i["pv"][0].uci(): cp(i) for i in infos if i.get("pv")}
+            for m in moves:  # never ask again for a move the search gave no line for
+                rec["scores"].setdefault(m.uci(), -10000)
+            done[fen]["scores"].update(rec["scores"])
+            if "best" in rec:
+                done[fen]["best"] = rec["best"]
+            cache.write(json.dumps(rec) + "\n")
+            cache.flush()
+
         start = time.time()
-        with open(args.cache, "a") as cache:
-            for n, (p, fen) in enumerate(new, 1):
-                board, need_best, need = missing(fen)
-                rec = {"fen": fen, "depth": args.depth, "engine": name, "scores": {}}
-                if need_best:
-                    info = eng.analyse(board, chess.engine.Limit(depth=args.depth))
-                    rec["best"] = [info["pv"][0].uci(), cp(info)]
-                    if info["pv"][0] in need:
-                        rec["scores"][info["pv"][0].uci()] = cp(info)
-                        need = [m for m in need if m != info["pv"][0]]
-                if need:
-                    infos = eng.analyse(board, chess.engine.Limit(depth=args.depth), multipv=len(need), root_moves=need)
-                    rec["scores"].update({i["pv"][0].uci(): cp(i) for i in infos if i.get("pv")})
-                d = done[fen]
-                d["scores"].update(rec["scores"])
-                if "best" in rec:
-                    d["best"] = rec["best"]
-                cache.write(json.dumps(rec) + "\n")
-                cache.flush()
-                if n % 25 == 0 or n == len(new):
-                    rate = (time.time() - start) / n
-                    print(f"{n}/{len(new)} searched, {rate:.1f}s each, about {rate * (len(new) - n) / 60:.0f} min left", flush=True)
+        for n, (p, fen) in enumerate(new, 1):
+            judge(fen, search)
+            if n % 25 == 0 or n == len(new):
+                rate = (time.time() - start) / n
+                print(f"{n}/{len(new)} searched, {rate:.1f}s each, about {rate * (len(new) - n) / 60:.0f} min left", flush=True)
+        cache.close()
         eng.quit()
 
     removed = emptied = 0
     for p, fen in todo:
-        d = done.get(fen)
-        if not d or d["best"] is None:
+        gone = judge(fen, None)
+        if not gone:
             continue
         board = chess.Board(fen)
-        moves = book_moves(board, entries, by_key[chess.polyglot.zobrist_hash(board)])
-        scores = d["scores"]
-        top = max([d["best"][1]] + [scores[m.uci()] for _, m, _ in moves if m.uci() in scores])
-        margin = args.early_margin if ply(board) < args.early_plies else args.margin
-        left = len(moves)
-        for i, m, w in moves:
-            s = scores.get(m.uci())
-            if s is None:
-                continue
-            if top - s >= margin or (s <= args.floor and top - s >= args.floor_gap):
-                was = "" if any(i == j for j, _, _ in playable(moves, args.min_weight)) else ", not playable before"
-                print(f"remove {board.san(m):7} ({s:+} cp, best {top:+}, p {p:.4f}{was}) in {fen}")
-                entries[i][2] = 0
-                removed += 1
-                left -= 1
-        if left == 0:
+        for i, m, s, top in gone:
+            print(f"remove {board.san(m):7} ({s:+} cp, best {top:+}, p {p:.4f}) in {fen}")
+            entries[i][2] = 0
+            removed += 1
+        if not playable([x for x in book_moves(board, entries, by_key[chess.polyglot.zobrist_hash(board)])], args.min_weight):
             emptied += 1
+    keep = {k for k, idx in by_key.items() if any(entries[i][2] > 0 for i in idx)}
     with open(args.out, "wb") as f:
         for e in entries:
-            f.write(struct.pack(">QHHI", *e))
-    print(f"{removed} moves removed, {emptied} positions left with no book move; wrote {args.out}")
+            if e[0] in keep:
+                f.write(struct.pack(">QHHI", *e))
+    print(f"{removed} moves removed, {emptied} positions taken out of the book; wrote {args.out}")
 
 
 if __name__ == "__main__":
