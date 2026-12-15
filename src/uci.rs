@@ -21,6 +21,26 @@ const NAME: &str = concat!("Esper ", env!("CARGO_PKG_VERSION"));
 /// The "Win at Chess" tactical test suite (300 positions).
 const WAC_EPD: &str = include_str!("../suites/wac.epd");
 const LOSSES_EPD: &str = include_str!("../suites/losses.epd");
+
+/// How long a test suite searches each position.
+#[derive(Clone, Copy)]
+enum SuiteLimit {
+    /// Milliseconds: what a game gives, but the result depends on the machine's speed and load.
+    Time(u64),
+    /// Nodes: the same search on any machine; with Threads 1 the same result every run.
+    Nodes(u64),
+}
+
+impl SuiteLimit {
+    /// `[]` (the default milliseconds), `[ms]` or `["nodes", n]`; None if unreadable.
+    fn parse(args: &[&str], default_ms: u64) -> Option<SuiteLimit> {
+        match args {
+            [] => Some(SuiteLimit::Time(default_ms)),
+            ["nodes", n, ..] => n.parse().ok().filter(|&n| n > 0).map(SuiteLimit::Nodes),
+            [ms, ..] => ms.parse().ok().map(SuiteLimit::Time),
+        }
+    }
+}
 const SEARCH_STACK: usize = 16 * 1024 * 1024;
 const BENCH_FENS: [&str; 12] = [
     START_FEN,
@@ -1669,10 +1689,10 @@ impl Engine {
         );
     }
 
-    /// Run a tactical test suite in EPD format: search each position for `ms`
-    /// milliseconds and compare the move chosen with the `bm` (best move) and `am`
-    /// (avoid move) operations.
-    fn run_suite(&mut self, name: &str, epd: &str, ms: u64) {
+    /// Run a tactical test suite in EPD format: search each position for the
+    /// limit (milliseconds or nodes) and compare the move chosen with the `bm`
+    /// (best move) and `am` (avoid move) operations.
+    fn run_suite(&mut self, name: &str, epd: &str, limit: SuiteLimit) {
         let saved = (self.pos, self.keys.clone());
         let start = Instant::now();
         let (mut total, mut solved, mut nodes) = (0u32, 0u32, 0u64);
@@ -1725,7 +1745,11 @@ impl Engine {
             self.new_game();
             self.pos = pos;
             self.keys = vec![pos.key];
-            self.start_search(Limits { movetime: Some(ms), ..Limits::default() }, true);
+            let limits = match limit {
+                SuiteLimit::Time(ms) => Limits { movetime: Some(ms), ..Limits::default() },
+                SuiteLimit::Nodes(n) => Limits { nodes: Some(n), ..Limits::default() },
+            };
+            self.start_search(limits, true);
             self.wait();
             nodes += self.shared.total_nodes(self.threads);
             let best = self.pool.as_ref().unwrap().main.best_move;
@@ -1744,11 +1768,18 @@ impl Engine {
             }
         }
         let secs = start.elapsed().as_secs_f64().max(1e-9);
+        let per = match limit {
+            SuiteLimit::Time(ms) => format!("{ms} ms"),
+            SuiteLimit::Nodes(n) => format!("{n} nodes"),
+        };
         println!(
-            "\n{name}: solved {solved} of {total} ({:.1}%) at {ms} ms per position, {} thread(s)",
+            "\n{name}: solved {solved} of {total} ({:.1}%) at {per} per position, {} thread(s)",
             100.0 * solved as f64 / total.max(1) as f64,
             self.threads
         );
+        if matches!(limit, SuiteLimit::Nodes(_)) && self.threads > 1 {
+            println!("info string a node limit gives the same result every run only with Threads 1");
+        }
         println!("Time: {:.1} s  Nodes: {nodes}  NPS: {:.0}", secs, nodes as f64 / secs);
         if !failed.is_empty() {
             println!("Failed: {}", failed.join(" "));
@@ -1915,20 +1946,17 @@ impl Engine {
             "d" => print!("{}", self.pos.pretty()),
             "eval" => self.eval(),
             "perft" => self.perft(args.first().and_then(|s| s.parse().ok()).unwrap_or(1)),
-            "wac" => {
-                let ms = args.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
-                self.run_suite("WAC", WAC_EPD, ms);
-            }
-            "losses" => {
-                let ms = args.first().and_then(|s| s.parse().ok()).unwrap_or(10000);
-                self.run_suite("Losses", LOSSES_EPD, ms);
-            }
-            "epd" => match args.first().map(std::fs::read_to_string) {
-                Some(Ok(text)) => {
-                    let ms = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1000);
-                    self.run_suite(args[0], &text, ms);
-                }
-                _ => println!("info string usage: epd <file> [ms per position]"),
+            "wac" => match SuiteLimit::parse(args, 1000) {
+                Some(limit) => self.run_suite("WAC", WAC_EPD, limit),
+                None => println!("info string usage: wac [ms | nodes N]"),
+            },
+            "losses" => match SuiteLimit::parse(args, 10000) {
+                Some(limit) => self.run_suite("Losses", LOSSES_EPD, limit),
+                None => println!("info string usage: losses [ms | nodes N]"),
+            },
+            "epd" => match (args.first().map(std::fs::read_to_string), SuiteLimit::parse(args.get(1..).unwrap_or(&[]), 1000)) {
+                (Some(Ok(text)), Some(limit)) => self.run_suite(args[0], &text, limit),
+                _ => println!("info string usage: epd <file> [ms | nodes N]"),
             },
             "datagen" => {
                 self.wait();

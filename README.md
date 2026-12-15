@@ -390,9 +390,9 @@ These are typed at the engine prompt (or given on the command line).
 | `bench [depth]` | Searches a fixed set of positions (default depth 13) and prints nodes and NPS |
 | `smpbench [depth] [threads]` | Times the same search at 1, 2, 4… threads and reports the speed-up |
 | `evalbench [n]` | Measures NNUE evaluation throughput |
-| `wac [ms]` | Runs the 300 "Win at Chess" positions (built in from `suites/wac.epd`) at `ms` per position, default 1000, and reports the number solved |
-| `losses [ms]` | Runs the positions from lost games in `suites/losses.epd` (built in) at `ms` per position, default 10000: each is a move Esper missed or a mistake it made |
-| `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
+| `wac [ms \| nodes N]` | Runs the 300 "Win at Chess" positions (built in from `suites/wac.epd`) at `ms` per position, default 1000, or at `N` nodes per position, and reports the number solved |
+| `losses [ms \| nodes N]` | Runs the positions from lost games in `suites/losses.epd` (built in) at `ms` per position, default 10000, or at `N` nodes per position: each is a move Esper missed or a mistake it made |
+| `epd <file> [ms \| nodes N]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
 | `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [plies P]` | Works out how to play the lines from the current position, favouring lines where the opponent can go wrong, and stores them in `PrepFile` |
 | `prepare opponent NAME as white\|black [beyond N] ...` | The same against one opponent, whose moves come from `prep/NAME.scout` (see `tools/scout.py`); the result is `prep/NAME.bin` |
@@ -400,6 +400,12 @@ These are typed at the engine prompt (or given on the command line).
 | `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N] [min-elo=N] [analysed=keep\|skip]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
 | `selftest [games]` | Plays random games and checks incremental NNUE updates against full refreshes |
 | `evalfile <fens.txt>` | Prints the raw network output for each FEN in a file |
+
+A time limit tests what a game gives, but the result depends on the machine's
+speed and load, and with more than one thread it can differ from run to run. A
+node limit searches the same tree on any machine; with `Threads 1` it gives the
+same result every run, which is what a comparison of two builds or networks
+needs (`setoption name Threads value 1`, then `losses nodes 20000000`).
 
 ## How it works
 
