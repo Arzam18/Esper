@@ -33,13 +33,14 @@ use bullet::{
     value::{
         ValueTrainerBuilder,
         loader::{
-            DirectSequentialDataLoader, SfBinpackLoader,
+            DirectSequentialDataLoader,
             sfbinpack::{MoveType, PieceType, TrainingDataEntry},
         },
     },
 };
 use bulletformat::ChessBoard;
 
+mod binpack;
 mod threat_net;
 #[path = "../../src/threats.rs"]
 mod threats;
@@ -480,7 +481,9 @@ const USAGE: &str = "usage:
   esper-trainer train binpack=FILE_OR_DIR[,...] [buffer-mb=4096] [units-per-cp=2.7] ...
                       Stockfish .binpack data instead of data= (a directory means every .binpack
                       file in it; positions are filtered and shuffled buffer-mb megabytes at a
-                      time as they are read; a score of units-per-cp counts as one centipawn)
+                      time as they are read; a score of units-per-cp counts as one centipawn;
+                      with start=N reading starts about where superbatch N-1 left off, or at
+                      byte skip-bytes=B of the files end to end, skip-bytes=0 for the start)
   esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
   esper-trainer eval CHECKPOINT [hidden=1024] [qat=1] FEN...   (bullet's own float evaluation,
                       centipawns; qat=1 with the engine's rounding simulated)
@@ -665,6 +668,7 @@ fn train(args: &[String]) -> Result<(), String> {
         _ => {}
     }
     let buffer_mb: usize = get(&kv, "buffer-mb", 4096)?;
+    let skip_bytes: Option<u64> = kv.get("skip-bytes").map(|v| v.parse().map_err(|_| format!("bad skip-bytes: {v}"))).transpose()?;
     // Stockfish's data is scored in its internal units, not centipawns: a
     // score of about 270 there wins as often as 100 centipawns in Esper's own
     // games and in CCRL's (measured on the 2023 test80 files). Dividing by this
@@ -757,7 +761,7 @@ fn train(args: &[String]) -> Result<(), String> {
     } else {
         println!("{} binpack file(s), the first {}", binpacks.len(), binpacks[0]);
         let paths: Vec<&str> = binpacks.iter().map(String::as_str).collect();
-        run!(SfBinpackLoader::new_concat_multiple(&paths, buffer_mb, threads, keep_binpack_entry));
+        run!(binpack::BinpackLoader::new(&paths, buffer_mb, threads, keep_binpack_entry, skip_bytes));
     }
     Ok(())
 }
@@ -902,7 +906,7 @@ fn heads(args: &[String]) -> Result<(), String> {
     let paths: Vec<&str> = files.split(',').filter(|p| !p.is_empty()).collect();
     let want: u64 = get(&kv, "positions", 20_000_000)?;
     let min_share: f64 = get(&kv, "min-share", 0.1)?;
-    let loader = SfBinpackLoader::new_concat_multiple(&paths, 1024, 4, keep_binpack_entry);
+    let loader = binpack::BinpackLoader::new(&paths, 1024, 4, keep_binpack_entry, None);
     let mut counts = [0u64; threats::RAW_HEADS];
     let mut n = 0u64;
     // Threat inputs, pawn-pair inputs and both together, of every 16th position.

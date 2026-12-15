@@ -10,6 +10,8 @@ description = "Trains Esper's king-bucketed evaluation network with bullet"
 
 [dependencies]
 bulletformat = "1.8.0"
+# The binpack reader under binpack.rs (bullet uses the same version).
+sfbinpack = "0.6.4"
 # The parts under bullet's ready-made value trainer, for arch=threats.
 bullet_trainer = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee", package = "bullet-trainer" }
 bullet_compiler = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee", package = "bullet-compiler" }

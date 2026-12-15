@@ -192,7 +192,12 @@ Positions are filtered as they are read (not the first 16 plies, not in check,
 not where the move played is a capture or promotion, no mate scores) and
 shuffled `buffer-mb=4096` megabytes at a time. Stockfish scores positions in
 its own units, about 2.7 to one of Esper's centipawns (by how often a score
-goes on to win), so they are divided by `units-per-cp=2.7`. `arch=small` with `train`, `pack`
+goes on to win), so they are divided by `units-per-cp=2.7`. When resuming
+(`start=N`), reading starts about where superbatch N-1 left off rather than at
+the beginning, so the resumed run doesn't repeat what was just trained on:
+the positions already used are turned into bytes by sampling the start of each
+file. `skip-bytes=B` starts at byte B of the files end to end instead, and
+`skip-bytes=0` at the beginning. `arch=small` with `train`, `pack`
 and `eval` trains the small network of the previous section instead.
 
 Then:
