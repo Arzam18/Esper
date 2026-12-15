@@ -5,7 +5,7 @@
 <h1 align="center">Esper</h1>
 
 Esper is a UCI chess engine written in Rust. It evaluates positions with its own
-NNUE network, `next.esprnet`, trained with the trainer in `trainer/`, and has a
+NNUE network, `wdl25-400.esprnet`, trained with the trainer in `trainer/`, and has a
 Stockfish-style search with Lazy SMP, Syzygy tablebase support, and NEON, AVX2
 and AVX-512 code paths.
 
@@ -28,8 +28,8 @@ Chess960; FENs can give castling rights as `KQkq` or as rook files, Shredder-FEN
 
 | Command | Result |
 |---|---|
-| `cargo build --release` | Optimised build, network (`next.esprnet`) and opening book embedded; picks its SIMD path at run time |
-| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `next.esprnet` in the working directory or next to the binary |
+| `cargo build --release` | Optimised build, network (`wdl25-400.esprnet`) and opening book embedded; picks its SIMD path at run time |
+| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `wdl25-400.esprnet` in the working directory or next to the binary |
 | `cargo build --release --no-default-features --features embed` | Network embedded, opening book left out |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
@@ -140,7 +140,7 @@ nodes). Compare networks with
 
 ### A king-bucketed network, trained with bullet
 
-This is how `next.esprnet` is made. For data in the billions of positions,
+This is how `wdl25-400.esprnet` is made. For data in the billions of positions,
 `trainer/` trains a larger network with
 [bullet](https://github.com/jw1912/bullet) on the GPU: Apple Metal on macOS, NVIDIA CUDA
 elsewhere (needs the CUDA toolkit; `trainer/Cargo.toml` says how to switch to
@@ -267,9 +267,16 @@ Three more things can be added to `arch=threats`, each with its own switch
 With all three, this is the recipe for the embedded network:
 
 ```bash
-trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=400
-trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-400 next.esprnet
+trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=400 wdl=0.25
+trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-400 wdl25-400.esprnet
 ```
+
+`wdl25-400.esprnet` was trained this way on Stockfish's test80 data from January to July
+2023, and its SCALE (the u32 at byte 32 of the file) then set from 400 to 240
+by hand. `wdl=0.25` trains on a quarter game result and three quarters search
+score; with the default `wdl=0.75` it was 184 Elo weaker after 40 superbatches,
+and the full run beat `next.esprnet` (the same recipe with `wdl=0.75`) by 8 Elo
+at 100k nodes.
 
 Several binpack files are read one after another, not mixed, so a run sees one
 month at a time. `tools/interleave_binpacks.py OUT IN...` copies their chunks
@@ -291,7 +298,7 @@ cargo build --release --target wasm32-unknown-unknown --no-default-features
 writes `target/wasm32-unknown-unknown/release/esper.wasm` (about 560 KB), the
 whole engine as a WebAssembly module with no network inside it: the page hands
 it one. That is what a small network of your own is for (a few hundred
-kilobytes); the 92 MB `next.esprnet` loads too, but is slow here, since the
+kilobytes); the 92 MB `wdl25-400.esprnet` loads too, but is slow here, since the
 module has none of the hand-written SIMD.
 
 `web/` has what a page needs. `esper.mjs` wraps the module for JavaScript (a
@@ -349,7 +356,7 @@ esper -t 4 bench
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
 | `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
-| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`next.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-f12a5c2e781c.nnue`, but Esper no longer uses one |
+| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`wdl25-400.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-f12a5c2e781c.nnue`, but Esper no longer uses one |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -406,7 +413,7 @@ histories. Perft matches the published counts for the standard test positions.
 
 ### Evaluation
 
-The network, `next.esprnet` (92 MB), is Esper's own, trained with bullet as
+The network, `wdl25-400.esprnet` (92 MB), is Esper's own, trained with bullet as
 described under "Training your own network" above and evaluated by
 `src/bucketed.rs`. Each side's 1024-wide first layer (int16) is fed by three
 sets of inputs:
@@ -701,7 +708,8 @@ distance. `info` lines include `tbhits`.
 | `src/threats.rs` | Numbering of the threat inputs |
 | `src/small.rs` | The small trainable network: loading and inference |
 | `trainer/` | The bullet trainer for the embedded network's format |
-| `next.esprnet` | The embedded network (Git LFS) |
+| `wdl25-400.esprnet` | The embedded network (Git LFS) |
+| `next.esprnet` | The previous embedded network, trained with `wdl=0.75` (Git LFS) |
 | `src/datagen.rs` | Training data generation from self-play or PGN files |
 | `src/pgn.rs` | PGN reading for data generation |
 | `tools/train.py` | Trainer for the small network |
@@ -776,9 +784,9 @@ openings are `tools/openings.txt` unless `--openings` names another file.
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
 Each kind of network has its own profile of values: `BUCKETED` holds the values
-for king-bucketed networks such as `next.esprnet` where they differ from the
+for king-bucketed networks such as `wdl25-400.esprnet` where they differ from the
 defaults in `params!`. The defaults were tuned when Esper used Stockfish's
-network, and `BUCKETED` is still empty, so for now `next.esprnet` searches with
+network, and `BUCKETED` is still empty, so for now `wdl25-400.esprnet` searches with
 them. Tuning with the embedded network starts from its profile, and the results
 go into `BUCKETED`.
 Both scripts need python-chess and are adapted from the devilfish project.

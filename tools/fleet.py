@@ -915,12 +915,19 @@ def source_of(sha, embed, files):
     return out.getvalue(), embeds
 
 
+def embedded_nets(sha):
+    """The network a commit's build embeds: the file its src/nnue.rs includes."""
+    src = git("show", f"{sha}:src/nnue.rs", check=False) or ""
+    pattern = r'include_bytes!\(concat!\(env!\("CARGO_MANIFEST_DIR"\), "/([^"]+)"\)\)'
+    return re.findall(pattern, src) or ["next.esprnet"]
+
+
 def add_commit(ref, args, files, commits, embeds, side):
     """Resolve a commit and pack its source into `files`; its full hash."""
     sha = git("rev-parse", "--verify", f"{ref}^{{commit}}")
     commits[side] = sha
     if sha not in embeds:
-        files[("src", sha)], embeds[sha] = source_of(sha, args.embed or ["next.esprnet"], files)
+        files[("src", sha)], embeds[sha] = source_of(sha, args.embed or embedded_nets(sha), files)
     return sha
 
 
@@ -1671,7 +1678,7 @@ def main():
     s.add_argument("--option", action="append", default=[], help="NAME=VALUE for both engines (@FILE sends a file)")
     s.add_argument("--new-option", action="append", default=[], help="NAME=VALUE for the new engine")
     s.add_argument("--base-option", action="append", default=[], help="NAME=VALUE for the base engine")
-    s.add_argument("--embed", action="append", help="Git LFS file the build embeds (default next.esprnet)")
+    s.add_argument("--embed", action="append", help="Git LFS file the build embeds (default: the one src/nnue.rs names)")
     s.add_argument("--ref-nps", type=int, help="scale each worker's time control by this over its bench nps")
     s.add_argument("--lease", type=float, default=900.0, help="seconds before an unreported pair is given out again")
     s.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")
@@ -1696,7 +1703,7 @@ def main():
     a.add_argument("--openings", help="file with one FEN per line (default tools/openings.txt)")
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--option", action="append", default=[], help="NAME=VALUE for the engine (@FILE sends a file)")
-    a.add_argument("--embed", action="append", help="Git LFS file the build embeds (default next.esprnet)")
+    a.add_argument("--embed", action="append", help="Git LFS file the build embeds (default: the one src/nnue.rs names)")
     a.add_argument("--ref-nps", type=int, help="scale each worker's time control by this over its bench nps")
     a.add_argument("--lease", type=float, default=900.0, help="seconds before an unreported task is dropped")
     a.add_argument("--report", type=float, default=60.0, help="seconds between progress lines (default 60)")

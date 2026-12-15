@@ -7,7 +7,7 @@
 //! Each kind of network has its own profile of values: `params!` holds the
 //! defaults, tuned for Stockfish's network, and `BUCKETED` the values that
 //! differ for Esper's own king-bucketed networks (such as the embedded default,
-//! `next.esprnet`).
+//! `wdl25-400.esprnet`).
 //! Loading a network applies its profile, so a `setoption` of a parameter must
 //! come after `EvalFile` to stick.
 
