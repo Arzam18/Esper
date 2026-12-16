@@ -3657,15 +3657,22 @@ impl Searcher {
                     // A move that was fully searched at this depth and beat the previous
                     // best is still worth playing, even though the iteration was cut short.
                     if pv_idx == 0 && self.completed_depth > 0 && self.pv_len[0] > 0 {
-                        self.best_move = self.pv[0][0];
-                        self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
-                        let mv = self.best_move;
-                        if let Some(rs) = self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF) {
-                            self.best_score = rs.score;
-                        }
-                        if self.best_pv.first() != Some(&mv) || self.pv_len[0] > self.best_pv.len() {
-                            self.best_pv.clear();
-                            self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
+                        let mv = self.pv[0][0];
+                        let score =
+                            self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF).map(|rs| rs.score);
+                        // A loss is not proven until every root move has been searched: one
+                        // of the rest could delay or refute it. Keep the last finished
+                        // iteration's move, line and score then (Stockfish's abortedLossSearch).
+                        if score.map_or(true, |s| s > -MATE_BOUND) {
+                            self.best_move = mv;
+                            self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
+                            if let Some(s) = score {
+                                self.best_score = s;
+                            }
+                            if self.best_pv.first() != Some(&mv) || self.pv_len[0] > self.best_pv.len() {
+                                self.best_pv.clear();
+                                self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
+                            }
                         }
                     } else if let Some((m, reply, s)) = failed_high {
                         self.best_move = m;
