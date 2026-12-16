@@ -1272,9 +1272,6 @@ impl Picker {
                 Stage::GoodCapture => {
                     while self.cur < self.end_cur {
                         let e = self.pop_best();
-                        if e.m == self.tt_move {
-                            continue;
-                        }
                         if pos.see_ge(e.m, -e.v / 18) {
                             return e.m;
                         }
@@ -1344,13 +1341,9 @@ impl Picker {
                         // Drop the remaining quiets, including those already deferred.
                         self.end_bad = self.end_bad_caps;
                     } else {
-                        let [k0, k1, counter] = self.tried;
                         while self.cur < self.end_cur {
                             let e = self.get(self.cur);
                             self.cur += 1;
-                            if e.m == self.tt_move || (KILLERS && (e.m == k0 || e.m == k1 || e.m == counter)) {
-                                continue;
-                            }
                             if e.v > GOOD_QUIET_THRESHOLD {
                                 return e.m;
                             }
@@ -1366,25 +1359,16 @@ impl Picker {
                     if skip_quiets && self.end_cur > self.end_bad_caps {
                         self.end_cur = self.end_bad_caps;
                     }
-                    let [k0, k1, counter] = self.tried;
-                    while self.cur < self.end_cur {
+                    if self.cur < self.end_cur {
                         let e = self.get(self.cur);
                         self.cur += 1;
-                        if e.m == self.tt_move
-                            || (KILLERS && self.cur > self.end_bad_caps && (e.m == k0 || e.m == k1 || e.m == counter))
-                        {
-                            continue;
-                        }
                         return e.m;
                     }
                     self.stage = Stage::Done;
                 }
                 Stage::All => {
-                    while self.cur < self.end_cur {
-                        let e = self.pop_best();
-                        if e.m != self.tt_move {
-                            return e.m;
-                        }
+                    if self.cur < self.end_cur {
+                        return self.pop_best().m;
                     }
                     self.stage = Stage::Done;
                 }
@@ -2083,7 +2067,16 @@ impl Searcher {
     /// agrees: its own entry must not contradict the cutoff. This guards against
     /// scores carried over from transpositions with a different history.
     fn tt_cutoff_confirmed(&self, pos: &Position, tt_move: Move, tt_score: i32, beta: i32, depth: i32) -> bool {
-        if depth < 7 || tt_move.is_none() || tt_score.abs() >= MATE_BOUND || !pos.is_legal(tt_move) {
+        let f = tt_move.flag();
+        if depth < 7
+            || tt_move.is_none()
+            || tt_score.abs() >= MATE_BOUND
+            || f == FLAG_EP
+            || f == FLAG_KCASTLE
+            || f == FLAG_QCASTLE
+            || tt_move.is_promo()
+            || !pos.is_legal(tt_move)
+        {
             return true;
         }
         match self.tt.probe(pos.tt_key_after(tt_move)) {
@@ -2307,7 +2300,7 @@ impl Searcher {
                 // Lean the stand-pat score toward beta.
                 best = (478 * best + 546 * beta) / 1024;
                 if tte.is_none() {
-                    self.tt.store(pos.tt_key(), Move::NONE, NONE, raw_eval, DEPTH_UNSEARCHED, BOUND_LOWER, false);
+                    self.tt.store(pos.tt_key(), Move::NONE, NONE, raw_eval, DEPTH_UNSEARCHED, 0, false);
                 }
                 return best;
             }
@@ -2344,7 +2337,7 @@ impl Searcher {
                     if move_count > 2 {
                         continue;
                     }
-                    let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
+                    let victim = if m.flag() == FLAG_EP { PAWN } else { piece_type(pos.board[m.to()]) };
                     let fut = futility_base + PIECE_VALUE[victim];
                     if fut <= alpha {
                         best = best.max(fut);
