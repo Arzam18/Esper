@@ -601,7 +601,7 @@ than the book plays it. Nothing is searched and no move outside the book is
 ever added.
 
 It writes `esper-prep.bin` from the games against opponents rated 2850 and up,
-and `prep/NAME.bin` for every opponent met 40 times or more, in which the
+and `prep/NAME.bin` for every opponent met 20 times or more, in which the
 games against that opponent count first. The engine plays from these before
 its book, drawing among a position's moves by weight and leaving out those
 under `BookMinWeight` percent of the heaviest (see `PrepFile` and

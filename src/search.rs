@@ -810,9 +810,6 @@ fn score_to_tt(s: i32, ply: usize) -> i32 {
     }
 }
 
-/// Stockfish's value_from_tt: mate and tablebase scores that the 50-move rule
-/// could overtake are downgraded to the largest non-decisive bound.
-#[inline(always)]
 /// How much of an evaluation to take away as the fifty-move counter runs up.
 ///
 /// The fraction is r(300 - r) / 37800 for r = min(rule50, 100): it reaches the
@@ -825,6 +822,9 @@ fn fade50(v: i32, rule50: u8) -> i32 {
     (v as i64 * r * (300 - r) / 37800) as i32
 }
 
+/// Stockfish's value_from_tt: mate and tablebase scores that the 50-move rule
+/// could overtake are downgraded to the largest non-decisive bound.
+#[inline(always)]
 fn score_from_tt(s: i32, ply: usize, rule50: u8) -> i32 {
     if s == NONE {
         return NONE;

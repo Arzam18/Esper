@@ -89,7 +89,7 @@ def main():
     ap.add_argument("--book", default=os.path.join(ROOT, "books", "esper.bin"))
     ap.add_argument("--out", default=ROOT, help="where esper-prep.bin and prep/ go")
     ap.add_argument("--min-rating", type=int, default=2850, help="the pool: opponents rated at least this")
-    ap.add_argument("--min-opponent", type=int, default=40, help="games against an opponent before it gets its own file")
+    ap.add_argument("--min-opponent", type=int, default=20, help="games against an opponent before it gets its own file")
     ap.add_argument("--show", type=int, default=14, help="how many of the biggest changes to print")
     args = ap.parse_args()
     os.makedirs(args.cache, exist_ok=True)
