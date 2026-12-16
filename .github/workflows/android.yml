@@ -1,0 +1,170 @@
+name: Build Esper Android ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: esper-android-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_LFS_SKIP_SMUDGE: "1"
+  ANDROID_API_LEVEL: "24"
+
+jobs:
+  build:
+    name: Build Esper Android ARM64 (API 24)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Identify embedded NNUE network
+        id: network
+        shell: bash
+        run: |
+          set -euo pipefail
+          net=$(sed -n 's/.*include_bytes!.*"\/\([^"]*\)".*/\1/p' src/nnue.rs | head -n 1)
+          if [ -z "$net" ] || [ ! -f "$net" ]; then
+            echo "::error::Could not find the embedded network referenced by src/nnue.rs"
+            exit 1
+          fi
+
+          pointer=$(git show "HEAD:$net")
+          expected_oid=$(printf '%s\n' "$pointer" | sed -n 's/^oid sha256:\([0-9a-f]\{64\}\)$/\1/p')
+          if [ -z "$expected_oid" ]; then
+            echo "::error::$net is not a Git LFS pointer in this checkout"
+            exit 1
+          fi
+
+          echo "net=$net" >> "$GITHUB_OUTPUT"
+          echo "expected_oid=$expected_oid" >> "$GITHUB_OUTPUT"
+          echo "Embedded network: $net" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download embedded NNUE from Git LFS
+        shell: bash
+        env:
+          NET: ${{ steps.network.outputs.net }}
+          EXPECTED_OID: ${{ steps.network.outputs.expected_oid }}
+        run: |
+          set -euo pipefail
+          git lfs install --local
+          git lfs pull --include "$NET" --exclude ""
+
+          actual_size=$(wc -c < "$NET")
+          if [ "$actual_size" -lt 1000000 ]; then
+            echo "::error::$NET is only $actual_size bytes; Git LFS returned a pointer instead of the network"
+            exit 1
+          fi
+
+          actual_oid=$(sha256sum "$NET" | cut -d' ' -f1)
+          if [ "$actual_oid" != "$EXPECTED_OID" ]; then
+            echo "::error::NNUE SHA-256 mismatch: expected $EXPECTED_OID, got $actual_oid"
+            exit 1
+          fi
+          echo "Verified $NET ($actual_size bytes, SHA-256 $actual_oid)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Install Rust and Android target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustc -vV
+          cargo -V
+
+      - name: Build native Android ARM64 executable
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="$TOOLCHAIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+
+          if [ ! -x "$LINKER" ]; then
+            echo "::error::Android linker not found: $LINKER"
+            exit 1
+          fi
+
+          # Rust links the executable; cc uses the same NDK toolchain to compile
+          # Esper's vendored Fathom Syzygy tablebase C source.
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
+          export CC_aarch64_linux_android="$LINKER"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CFLAGS_aarch64_linux_android="-O3"
+
+          # The source archive does not contain books/esper.bin. Disable only
+          # the optional opening-book feature; keep the embedded NNUE network.
+          # Do not enable dotprod at compile time: Esper selects NEON or NEON-dot
+          # at runtime, so the executable remains safe on baseline ARM64 CPUs.
+          cargo build \
+            --release \
+            --locked \
+            --target aarch64-linux-android \
+            --no-default-features \
+            --features embed
+
+      - name: Verify Android executable
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          BIN="target/aarch64-linux-android/release/esper"
+          if [ ! -s "$BIN" ]; then
+            echo "::error::Expected Android executable was not produced: $BIN"
+            exit 1
+          fi
+
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOLCHAIN/llvm-readelf" -h "$BIN" | tee /tmp/esper-elf-header.txt
+          grep -q 'AArch64' /tmp/esper-elf-header.txt
+          "$TOOLCHAIN/llvm-readelf" -l "$BIN" | tee /tmp/esper-elf-program-headers.txt
+          grep -q '/system/bin/linker64' /tmp/esper-elf-program-headers.txt
+
+          "$TOOLCHAIN/llvm-strip" --strip-debug "$BIN"
+          file "$BIN"
+          ls -lh "$BIN"
+
+      - name: Package Android ARM64 executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACKAGE="esper-android-arm64-api24"
+          mkdir -p "dist/$PACKAGE"
+          install -m 755 target/aarch64-linux-android/release/esper "dist/$PACKAGE/esper"
+          cp README.md "dist/$PACKAGE/"
+          for f in LICENSE* COPYING* NOTICE*; do
+            if [ -f "$f" ]; then cp "$f" "dist/$PACKAGE/"; fi
+          done
+          (
+            cd dist
+            zip -qr "$PACKAGE.zip" "$PACKAGE"
+          )
+          ls -lh "dist/$PACKAGE.zip" "dist/$PACKAGE/esper"
+
+      - name: Upload Android ARM64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Esper-Android-ARM64-API24
+          path: |
+            dist/esper-android-arm64-api24.zip
+            dist/esper-android-arm64-api24/esper
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
