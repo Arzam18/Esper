@@ -3659,11 +3659,11 @@ impl Searcher {
                     if pv_idx == 0 && self.completed_depth > 0 && self.pv_len[0] > 0 {
                         self.best_move = self.pv[0][0];
                         self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
-                        if self.best_pv.first() != Some(&self.best_move) {
-                            let mv = self.best_move;
-                            if let Some(rs) = self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF) {
-                                self.best_score = rs.score;
-                            }
+                        let mv = self.best_move;
+                        if let Some(rs) = self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF) {
+                            self.best_score = rs.score;
+                        }
+                        if self.best_pv.first() != Some(&mv) || self.pv_len[0] > self.best_pv.len() {
                             self.best_pv.clear();
                             self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
                         }
@@ -3673,12 +3673,16 @@ impl Searcher {
                         // The thread vote reads best_pv, so it must name the move this
                         // thread would play (Stockfish votes with rootMoves[0], which the
                         // fail-high move already leads), scored at its lower bound.
-                        if self.completed_depth > 0 && self.best_pv.first() != Some(&m) {
-                            self.best_score = s;
-                            self.best_pv.clear();
-                            self.best_pv.push(m);
-                            if !reply.is_none() {
-                                self.best_pv.push(reply);
+                        if self.completed_depth > 0 {
+                            if self.best_pv.first() != Some(&m) {
+                                self.best_score = s;
+                                self.best_pv.clear();
+                                self.best_pv.push(m);
+                                if !reply.is_none() {
+                                    self.best_pv.push(reply);
+                                }
+                            } else if s > self.best_score {
+                                self.best_score = s;
                             }
                         }
                     }
@@ -3852,24 +3856,31 @@ impl ThreadResult {
 
 /// Pick the thread whose result to play (Stockfish's get_best_thread). Every
 /// thread votes for its best move weighted by `(score - min_score + 14) * depth`;
-/// the move with the most votes wins (ties to the longer PV). A thread with a
-/// proven result is preferred, the more decisive the better.
+/// the move with the most votes wins (ties to the longer PV). A proven win
+/// (shorter is better) beats any non-win, and any non-loss or slower loss beats
+/// a faster proven loss.
 fn best_thread(results: &[ThreadResult]) -> usize {
     let valid = |r: &ThreadResult| r.completed_depth > 0 && !r.best_pv.is_empty();
     if !valid(&results[0]) {
         return 0;
     }
-    let min_score = results.iter().filter(|r| valid(r)).map(|r| r.best_score).min().unwrap_or(0);
+    // Exclude proven-loss scores from `min_score` and votes so one losing thread
+    // cannot flatten `(score - min_score + 14)` for all normal threads.
+    let min_score = results
+        .iter()
+        .filter(|r| valid(r) && r.best_score > -MATE_BOUND)
+        .map(|r| r.best_score)
+        .min()
+        .unwrap_or(0);
     let vote_for = |mv: Move| -> i64 {
         let mut total = 0i64;
-        for r in results.iter().filter(|r| valid(r)) {
+        for r in results.iter().filter(|r| valid(r) && r.best_score > -MATE_BOUND) {
             if r.best_pv[0] == mv {
                 total += (r.best_score - min_score + 14) as i64 * r.completed_depth as i64;
             }
         }
         total
     };
-    let decisive = |s: i32| s.abs() >= MATE_BOUND;
     let mut best = 0;
     let mut best_votes = vote_for(results[0].best_pv[0]);
     for (i, r) in results.iter().enumerate().skip(1) {
@@ -3878,11 +3889,16 @@ fn best_thread(results: &[ThreadResult]) -> usize {
         }
         let b = &results[best];
         let vr = vote_for(r.best_pv[0]);
-        let better = if decisive(b.best_score) {
-            decisive(r.best_score) && r.best_score.abs() > b.best_score.abs()
+        let better = if b.best_score >= MATE_BOUND {
+            r.best_score > b.best_score
+        } else if r.best_score >= MATE_BOUND {
+            true
+        } else if b.best_score <= -MATE_BOUND {
+            r.best_score > b.best_score
+        } else if r.best_score <= -MATE_BOUND {
+            false
         } else {
-            decisive(r.best_score)
-                || (r.best_score > -MATE_BOUND && (vr > best_votes || (vr == best_votes && r.best_pv.len() > b.best_pv.len())))
+            vr > best_votes || (vr == best_votes && r.best_pv.len() > b.best_pv.len())
         };
         if better {
             best = i;
@@ -4147,6 +4163,15 @@ impl ThreadPool {
                 let line = Line { score: r.best_score, seldepth: r.best_seldepth, pv: r.best_pv.clone() };
                 self.main.print_info(r.completed_depth, 0, &line, "");
             }
+        } else if !silent
+            && r.completed_depth > 0
+            && !r.best_pv.is_empty()
+            && self.main.root_lines.first().map(|l| l.0) != Some(self.main.best_move)
+        {
+            // Main thread switched best_move mid-depth before stopping and won
+            // the vote; emit a matching info line before `bestmove`.
+            let line = Line { score: r.best_score, seldepth: r.best_seldepth, pv: r.best_pv.clone() };
+            self.main.print_info(r.completed_depth, 0, &line, "");
         }
         // Without a reply in the PV, take one from the hash table (Stockfish).
         if self.main.ponder_move.is_none() && !self.main.best_move.is_none() {
@@ -4169,5 +4194,49 @@ impl Drop for ThreadPool {
                 let _ = j.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tr(depth: i32, score: i32, mv: u16, pv_len: usize) -> ThreadResult {
+        ThreadResult {
+            completed_depth: depth,
+            best_score: score,
+            avg_score: score,
+            best_seldepth: depth as usize,
+            best_pv: vec![Move(mv); pv_len],
+        }
+    }
+
+    #[test]
+    fn best_thread_handles_mate_and_losing_scores() {
+        // Getting mated must NEVER beat a normal score.
+        let r = vec![tr(20, 50, 1, 4), tr(20, -MATE + 10, 2, 4)];
+        assert_eq!(best_thread(&r), 0);
+
+        // Getting mated faster must NEVER beat delivering mate.
+        let r = vec![tr(20, MATE - 8, 1, 4), tr(20, -MATE + 4, 2, 4)];
+        assert_eq!(best_thread(&r), 0);
+
+        // Shorter winning mate beats longer winning mate.
+        let r = vec![tr(20, MATE - 8, 1, 4), tr(18, MATE - 6, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // Winning mate beats a normal score.
+        let r = vec![tr(22, 300, 1, 4), tr(18, MATE - 10, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // Slower loss beats faster loss; non-loss beats any loss.
+        let r = vec![tr(20, -MATE + 4, 1, 4), tr(20, -MATE + 10, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+        let r = vec![tr(20, -MATE + 4, 1, 4), tr(19, -150, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // One thread seeing a losing mate must not flatten min_score for normal threads.
+        let r = vec![tr(20, 50, 1, 4), tr(20, -MATE + 10, 2, 4), tr(21, -100, 3, 4)];
+        assert_eq!(best_thread(&r), 0);
     }
 }
