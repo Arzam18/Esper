@@ -142,8 +142,12 @@ const RACE_LEAD_MOVES: f64 = 20.0;
 /// One long think (falling score, unstable best move) may take the cap plus
 /// this share of the time lead: 1/4.
 const RACE_SPIKE_LEAD: f64 = 4.0;
-/// Behind such an opponent a move still gets this share of the clock (1/150).
-const RACE_MIN_SHARE: f64 = 150.0;
+/// Behind such an opponent a move still gets this share of the clock (1/60).
+/// At 1/150 a 70 ms-a-move opponent held every move to 130-260 ms from 20 s
+/// down, and two 30 s games slid from -1 to lost by mate with 12 s unused: a
+/// race against such a pace cannot be won, and the share alone cannot flag,
+/// each move taking 1/60 of what is left.
+const RACE_MIN_SHARE: f64 = 60.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
 /// changing, and capping them cost about 9 Elo at 5s+0.05s (676 games, together
@@ -1272,9 +1276,6 @@ impl Picker {
                 Stage::GoodCapture => {
                     while self.cur < self.end_cur {
                         let e = self.pop_best();
-                        if e.m == self.tt_move {
-                            continue;
-                        }
                         if pos.see_ge(e.m, -e.v / 18) {
                             return e.m;
                         }
@@ -1344,13 +1345,9 @@ impl Picker {
                         // Drop the remaining quiets, including those already deferred.
                         self.end_bad = self.end_bad_caps;
                     } else {
-                        let [k0, k1, counter] = self.tried;
                         while self.cur < self.end_cur {
                             let e = self.get(self.cur);
                             self.cur += 1;
-                            if e.m == self.tt_move || (KILLERS && (e.m == k0 || e.m == k1 || e.m == counter)) {
-                                continue;
-                            }
                             if e.v > GOOD_QUIET_THRESHOLD {
                                 return e.m;
                             }
@@ -1366,25 +1363,16 @@ impl Picker {
                     if skip_quiets && self.end_cur > self.end_bad_caps {
                         self.end_cur = self.end_bad_caps;
                     }
-                    let [k0, k1, counter] = self.tried;
-                    while self.cur < self.end_cur {
+                    if self.cur < self.end_cur {
                         let e = self.get(self.cur);
                         self.cur += 1;
-                        if e.m == self.tt_move
-                            || (KILLERS && self.cur > self.end_bad_caps && (e.m == k0 || e.m == k1 || e.m == counter))
-                        {
-                            continue;
-                        }
                         return e.m;
                     }
                     self.stage = Stage::Done;
                 }
                 Stage::All => {
-                    while self.cur < self.end_cur {
-                        let e = self.pop_best();
-                        if e.m != self.tt_move {
-                            return e.m;
-                        }
+                    if self.cur < self.end_cur {
+                        return self.pop_best().m;
                     }
                     self.stage = Stage::Done;
                 }
@@ -2083,7 +2071,16 @@ impl Searcher {
     /// agrees: its own entry must not contradict the cutoff. This guards against
     /// scores carried over from transpositions with a different history.
     fn tt_cutoff_confirmed(&self, pos: &Position, tt_move: Move, tt_score: i32, beta: i32, depth: i32) -> bool {
-        if depth < 7 || tt_move.is_none() || tt_score.abs() >= MATE_BOUND || !pos.is_legal(tt_move) {
+        let f = tt_move.flag();
+        if depth < 7
+            || tt_move.is_none()
+            || tt_score.abs() >= MATE_BOUND
+            || f == FLAG_EP
+            || f == FLAG_KCASTLE
+            || f == FLAG_QCASTLE
+            || tt_move.is_promo()
+            || !pos.is_legal(tt_move)
+        {
             return true;
         }
         match self.tt.probe(pos.tt_key_after(tt_move)) {
@@ -2307,7 +2304,7 @@ impl Searcher {
                 // Lean the stand-pat score toward beta.
                 best = (478 * best + 546 * beta) / 1024;
                 if tte.is_none() {
-                    self.tt.store(pos.tt_key(), Move::NONE, NONE, raw_eval, DEPTH_UNSEARCHED, BOUND_LOWER, false);
+                    self.tt.store(pos.tt_key(), Move::NONE, NONE, raw_eval, DEPTH_UNSEARCHED, 0, false);
                 }
                 return best;
             }
@@ -2344,7 +2341,7 @@ impl Searcher {
                     if move_count > 2 {
                         continue;
                     }
-                    let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
+                    let victim = if m.flag() == FLAG_EP { PAWN } else { piece_type(pos.board[m.to()]) };
                     let fut = futility_base + PIECE_VALUE[victim];
                     if fut <= alpha {
                         best = best.max(fut);
@@ -3657,15 +3654,22 @@ impl Searcher {
                     // A move that was fully searched at this depth and beat the previous
                     // best is still worth playing, even though the iteration was cut short.
                     if pv_idx == 0 && self.completed_depth > 0 && self.pv_len[0] > 0 {
-                        self.best_move = self.pv[0][0];
-                        self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
-                        if self.best_pv.first() != Some(&self.best_move) {
-                            let mv = self.best_move;
-                            if let Some(rs) = self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF) {
-                                self.best_score = rs.score;
+                        let mv = self.pv[0][0];
+                        let score =
+                            self.root_stats.iter().find(|rs| rs.mv == mv && rs.score > -INF).map(|rs| rs.score);
+                        // A loss is not proven until every root move has been searched: one
+                        // of the rest could delay or refute it. Keep the last finished
+                        // iteration's move, line and score then (Stockfish's abortedLossSearch).
+                        if score.map_or(true, |s| s > -MATE_BOUND) {
+                            self.best_move = mv;
+                            self.ponder_move = if self.pv_len[0] > 1 { self.pv[0][1] } else { Move::NONE };
+                            if let Some(s) = score {
+                                self.best_score = s;
                             }
-                            self.best_pv.clear();
-                            self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
+                            if self.best_pv.first() != Some(&mv) || self.pv_len[0] > self.best_pv.len() {
+                                self.best_pv.clear();
+                                self.best_pv.extend_from_slice(&self.pv[0][..self.pv_len[0]]);
+                            }
                         }
                     } else if let Some((m, reply, s)) = failed_high {
                         self.best_move = m;
@@ -3673,12 +3677,16 @@ impl Searcher {
                         // The thread vote reads best_pv, so it must name the move this
                         // thread would play (Stockfish votes with rootMoves[0], which the
                         // fail-high move already leads), scored at its lower bound.
-                        if self.completed_depth > 0 && self.best_pv.first() != Some(&m) {
-                            self.best_score = s;
-                            self.best_pv.clear();
-                            self.best_pv.push(m);
-                            if !reply.is_none() {
-                                self.best_pv.push(reply);
+                        if self.completed_depth > 0 {
+                            if self.best_pv.first() != Some(&m) {
+                                self.best_score = s;
+                                self.best_pv.clear();
+                                self.best_pv.push(m);
+                                if !reply.is_none() {
+                                    self.best_pv.push(reply);
+                                }
+                            } else if s > self.best_score {
+                                self.best_score = s;
                             }
                         }
                     }
@@ -3852,24 +3860,31 @@ impl ThreadResult {
 
 /// Pick the thread whose result to play (Stockfish's get_best_thread). Every
 /// thread votes for its best move weighted by `(score - min_score + 14) * depth`;
-/// the move with the most votes wins (ties to the longer PV). A thread with a
-/// proven result is preferred, the more decisive the better.
+/// the move with the most votes wins (ties to the longer PV). A proven win
+/// (shorter is better) beats any non-win, and any non-loss or slower loss beats
+/// a faster proven loss.
 fn best_thread(results: &[ThreadResult]) -> usize {
     let valid = |r: &ThreadResult| r.completed_depth > 0 && !r.best_pv.is_empty();
     if !valid(&results[0]) {
         return 0;
     }
-    let min_score = results.iter().filter(|r| valid(r)).map(|r| r.best_score).min().unwrap_or(0);
+    // Exclude proven-loss scores from `min_score` and votes so one losing thread
+    // cannot flatten `(score - min_score + 14)` for all normal threads.
+    let min_score = results
+        .iter()
+        .filter(|r| valid(r) && r.best_score > -MATE_BOUND)
+        .map(|r| r.best_score)
+        .min()
+        .unwrap_or(0);
     let vote_for = |mv: Move| -> i64 {
         let mut total = 0i64;
-        for r in results.iter().filter(|r| valid(r)) {
+        for r in results.iter().filter(|r| valid(r) && r.best_score > -MATE_BOUND) {
             if r.best_pv[0] == mv {
                 total += (r.best_score - min_score + 14) as i64 * r.completed_depth as i64;
             }
         }
         total
     };
-    let decisive = |s: i32| s.abs() >= MATE_BOUND;
     let mut best = 0;
     let mut best_votes = vote_for(results[0].best_pv[0]);
     for (i, r) in results.iter().enumerate().skip(1) {
@@ -3878,11 +3893,16 @@ fn best_thread(results: &[ThreadResult]) -> usize {
         }
         let b = &results[best];
         let vr = vote_for(r.best_pv[0]);
-        let better = if decisive(b.best_score) {
-            decisive(r.best_score) && r.best_score.abs() > b.best_score.abs()
+        let better = if b.best_score >= MATE_BOUND {
+            r.best_score > b.best_score
+        } else if r.best_score >= MATE_BOUND {
+            true
+        } else if b.best_score <= -MATE_BOUND {
+            r.best_score > b.best_score
+        } else if r.best_score <= -MATE_BOUND {
+            false
         } else {
-            decisive(r.best_score)
-                || (r.best_score > -MATE_BOUND && (vr > best_votes || (vr == best_votes && r.best_pv.len() > b.best_pv.len())))
+            vr > best_votes || (vr == best_votes && r.best_pv.len() > b.best_pv.len())
         };
         if better {
             best = i;
@@ -4147,6 +4167,15 @@ impl ThreadPool {
                 let line = Line { score: r.best_score, seldepth: r.best_seldepth, pv: r.best_pv.clone() };
                 self.main.print_info(r.completed_depth, 0, &line, "");
             }
+        } else if !silent
+            && r.completed_depth > 0
+            && !r.best_pv.is_empty()
+            && self.main.root_lines.first().map(|l| l.0) != Some(self.main.best_move)
+        {
+            // Main thread switched best_move mid-depth before stopping and won
+            // the vote; emit a matching info line before `bestmove`.
+            let line = Line { score: r.best_score, seldepth: r.best_seldepth, pv: r.best_pv.clone() };
+            self.main.print_info(r.completed_depth, 0, &line, "");
         }
         // Without a reply in the PV, take one from the hash table (Stockfish).
         if self.main.ponder_move.is_none() && !self.main.best_move.is_none() {
@@ -4169,5 +4198,49 @@ impl Drop for ThreadPool {
                 let _ = j.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tr(depth: i32, score: i32, mv: u16, pv_len: usize) -> ThreadResult {
+        ThreadResult {
+            completed_depth: depth,
+            best_score: score,
+            avg_score: score,
+            best_seldepth: depth as usize,
+            best_pv: vec![Move(mv); pv_len],
+        }
+    }
+
+    #[test]
+    fn best_thread_handles_mate_and_losing_scores() {
+        // Getting mated must NEVER beat a normal score.
+        let r = vec![tr(20, 50, 1, 4), tr(20, -MATE + 10, 2, 4)];
+        assert_eq!(best_thread(&r), 0);
+
+        // Getting mated faster must NEVER beat delivering mate.
+        let r = vec![tr(20, MATE - 8, 1, 4), tr(20, -MATE + 4, 2, 4)];
+        assert_eq!(best_thread(&r), 0);
+
+        // Shorter winning mate beats longer winning mate.
+        let r = vec![tr(20, MATE - 8, 1, 4), tr(18, MATE - 6, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // Winning mate beats a normal score.
+        let r = vec![tr(22, 300, 1, 4), tr(18, MATE - 10, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // Slower loss beats faster loss; non-loss beats any loss.
+        let r = vec![tr(20, -MATE + 4, 1, 4), tr(20, -MATE + 10, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+        let r = vec![tr(20, -MATE + 4, 1, 4), tr(19, -150, 2, 4)];
+        assert_eq!(best_thread(&r), 1);
+
+        // One thread seeing a losing mate must not flatten min_score for normal threads.
+        let r = vec![tr(20, 50, 1, 4), tr(20, -MATE + 10, 2, 4), tr(21, -100, 3, 4)];
+        assert_eq!(best_thread(&r), 0);
     }
 }

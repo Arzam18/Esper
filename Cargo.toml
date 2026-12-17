@@ -1,6 +1,6 @@
 [package]
 name = "esper"
-version = "3.1.3"
+version = "3.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "A UCI chess engine using Stockfish's NNUE network"
@@ -11,7 +11,7 @@ embed-resource = "3"
 
 [features]
 default = ["embed", "book"]
-# Embed the default network (wdl25-400.esprnet) in the binary so the engine is a
+# Embed the default network (all600.esprnet) in the binary so the engine is a
 # single standalone file. Stockfish's network is never embedded: `EvalFile
 # <stockfish>` reads nn-f12a5c2e781c.nnue from the working directory or next to
 # the binary.
