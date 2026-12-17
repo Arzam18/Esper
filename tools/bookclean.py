@@ -156,6 +156,8 @@ def add_args(ap):
     ap.add_argument("--floor", type=int, default=-60, help="a move scoring this or less goes if ...")
     ap.add_argument("--floor-gap", type=int, default=15, help="... some move is at least this much better")
     ap.add_argument("--min-weight", type=int, default=10, help="the engine's BookMinWeight")
+    ap.add_argument("--no-recheck-cached", dest="recheck_cached", action="store_false",
+                    help="judge only the positions the walk and --seed reach, not every position in --cache")
     ap.add_argument("--seed", nargs="*", default=[], metavar="PGN",
                     help="also judge every book position along these games, however rarely reached")
 
@@ -171,11 +173,16 @@ def settle(board, moves, d, params, search):
         left = [x for x in moves if all(x[0] != g[0] for g in gone)]
         play = playable(left, params["min_weight"])
         need = [m for _, m, _ in play if m.uci() not in d["scores"]]
-        if d["best"] is None or need or d["best"][0] not in d["scores"]:
+        # A record of an older format has no best move, only scores: with every
+        # playable move scored, the best of all scores known stands in for it
+        # (removing more, never less, than a fresh search might).
+        stale = d["best"] is None and not need and d["scores"]
+        if not stale and (d["best"] is None or need or d["best"][0] not in d["scores"]):
             if search is None:
                 return None
             search(board, d["best"] is None, [m for _, m, _ in play], d)
-        top = max([d["scores"][d["best"][0]]] + [d["scores"][m.uci()] for _, m, _ in play])
+        known = [d["scores"][d["best"][0]]] if d["best"] and d["best"][0] in d["scores"] else []
+        top = max(known + list(d["scores"].values()) + [d["scores"][m.uci()] for _, m, _ in play])
         out = [(i, m, d["scores"][m.uci()], top) for i, m, _ in play
                if top - d["scores"][m.uci()] >= margin
                or (d["scores"][m.uci()] <= params["floor"] and top - d["scores"][m.uci()] >= params["floor_gap"])]
@@ -238,6 +245,18 @@ class Pass:
         if os.path.exists(args.cache):
             for line in open(args.cache):
                 add_record(self.done, json.loads(line), args.depth)
+        if args.recheck_cached:
+            # Every position some earlier pass searched, however rarely it is
+            # reached now: a cached record without the best move (an older
+            # format), or one whose moves have changed, is judged again rather
+            # than left in the book because the walk no longer gets there. A
+            # 35 cp worse Na5 survived a 20 cp pass that way, scored but below
+            # --reach, and lost a game.
+            have = {fen for _, fen in self.todo}
+            extra = [(0.0, fen) for fen in self.done if fen not in have
+                     and playable(self.moves(chess.Board(fen)), args.min_weight)]
+            print(f"{len(extra)} more positions from earlier passes in {args.cache}", flush=True)
+            self.todo = self.todo + extra
         self.new = [(p, fen) for p, fen in self.todo if self.judge(fen, None) is None]
         print(f"{len(self.entries)} book entries; {len(self.todo)} positions reached at least {args.reach:g} "
               f"of the time; {len(self.new)} need searching", flush=True)

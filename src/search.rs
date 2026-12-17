@@ -142,8 +142,12 @@ const RACE_LEAD_MOVES: f64 = 20.0;
 /// One long think (falling score, unstable best move) may take the cap plus
 /// this share of the time lead: 1/4.
 const RACE_SPIKE_LEAD: f64 = 4.0;
-/// Behind such an opponent a move still gets this share of the clock (1/150).
-const RACE_MIN_SHARE: f64 = 150.0;
+/// Behind such an opponent a move still gets this share of the clock (1/60).
+/// At 1/150 a 70 ms-a-move opponent held every move to 130-260 ms from 20 s
+/// down, and two 30 s games slid from -1 to lost by mate with 12 s unused: a
+/// race against such a pace cannot be won, and the share alone cannot flag,
+/// each move taking 1/60 of what is left.
+const RACE_MIN_SHARE: f64 = 60.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
 /// changing, and capping them cost about 9 Elo at 5s+0.05s (676 games, together

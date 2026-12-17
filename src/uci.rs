@@ -90,6 +90,12 @@ struct LagMeter {
     expected: Option<(i64, usize, i64, bool)>,
     /// A stale ponder clock has been reported in an `info string`.
     stale_noted: bool,
+    /// When our last `bestmove` went out, and lichess's allowance of quick
+    /// moves left then (see `move_wait`).
+    last_move: Option<Instant>,
+    move_tokens: f64,
+    /// `BookMoveSpacing`, in ms.
+    spacing: u64,
     /// The last value reported in an `info string`.
     reported: u64,
     /// What the opponent's recent moves cost their clock, oldest first.
@@ -173,14 +179,38 @@ impl LagMeter {
 
     /// The search's move went out.
     fn on_bestmove(&mut self) {
-        // A ponder search that was stopped never had our clock running.
+        // A ponder search that was stopped never had our clock running, and
+        // its move is not played.
         if let Some((time, inc, side, Some(started), shown)) = self.pending.take() {
+            self.move_tokens = self.tokens_now() - 1.0;
+            self.last_move = Some(Instant::now());
             let spent = started.elapsed().as_millis() as i64;
             self.expected = Some((time as i64 - spent + inc as i64, side, spent, shown));
         }
     }
 
+    /// Lichess's allowance of quick moves as it stands now, in moves: it
+    /// refills one move every `spacing` ms, up to `BOOK_MOVE_BURST`.
+    fn tokens_now(&self) -> f64 {
+        let spacing = if self.spacing == 0 { BOOK_MOVE_SPACING_MS } else { self.spacing };
+        match self.last_move {
+            None => BOOK_MOVE_BURST,
+            Some(t) => {
+                let refill = t.elapsed().as_millis() as f64 / spacing.max(1) as f64;
+                (self.move_tokens + refill).min(BOOK_MOVE_BURST)
+            }
+        }
+    }
+
+    /// How long a move made now would be held by lichess, in ms.
+    fn move_wait(&self) -> u64 {
+        let t = self.tokens_now();
+        if self.spacing == 0 || t >= 1.0 { 0 } else { ((1.0 - t) * self.spacing as f64) as u64 }
+    }
+
     fn reset(&mut self) {
+        self.last_move = None;
+        self.move_tokens = BOOK_MOVE_BURST;
         self.pending = None;
         self.expected = None;
         self.opp_samples.clear();
@@ -232,7 +262,7 @@ struct SearchTask {
     shared: Arc<Shared>,
     /// A book move (and its book reply) to play if a short search does not refute it,
     /// and its telemetry line ("" with `Telemetry` off).
-    book: Option<(Move, Option<Move>, String)>,
+    book: Option<(Move, Option<Move>, String, (u64, u64))>,
     /// Set by `stop`: skip what is left of the book check.
     cancel: Arc<AtomicBool>,
     /// Play below full strength (`UCI_LimitStrength`).
@@ -263,6 +293,21 @@ impl BookFrom {
 /// A book move is dropped when a short search scores it this much (centipawns)
 /// below the move the search prefers.
 const BOOK_CHECK_MARGIN: i32 = 50;
+
+/// Lichess takes a bot's moves no faster than one every 300 ms once a few have
+/// come in quick succession: from the sixth instant book move on, each move
+/// POST was held until 300 ms after the one before, 200-240 ms charged to the
+/// clock a move (1.6-1.9 s of a 30 s game). That time is lost however the move
+/// is sent, so a book move due sooner than this after our last one is checked
+/// by a search until then (`BookMoveSpacing`, which sets it; 0 turns it off).
+/// Moves are measured from `bestmove`, a little before lichess sees them; the
+/// network delay is about the same for both, so it cancels.
+const BOOK_MOVE_SPACING_MS: u64 = 290;
+/// How many quick moves lichess lets through before it holds them: the 7th
+/// and the 8th instant move of two games were the first held.
+const BOOK_MOVE_BURST: f64 = 5.0;
+/// A shorter window than this is not worth a search.
+const BOOK_SPACING_MIN_MS: u64 = 20;
 
 /// How long each of the two book-check searches may take.
 fn book_check_ms(limits: &Limits, stm: usize) -> u64 {
@@ -324,6 +369,9 @@ pub struct Engine {
     book_depth: u32,
     /// Check each book move with a short search before playing it.
     book_check: bool,
+    /// `BookMoveSpacing`: a book move due sooner than this many ms after our
+    /// last move is checked by a search until then (0: never).
+    book_spacing: u64,
     /// The engine's own preparation (`PrepFile`, written by `prepare`): looked
     /// up before the overlay and the book. Loaded on first use.
     prep_file: String,
@@ -440,8 +488,7 @@ impl Engine {
                         // A book move is played only if a short search finds nothing
                         // clearly better: books built from game statistics hold blunders.
                         let mut book_played = false;
-                        if let Some((bm, bp, telem)) = book {
-                            let ms = book_check_ms(&limits, pos.stm);
+                        if let Some((bm, bp, telem, (ms, ms2))) = book {
                             let mut probe = Limits { movetime: Some(ms), ..Limits::default() };
                             let (best, ..) =
                                 pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, &shared);
@@ -450,6 +497,7 @@ impl Engine {
                             if !keep {
                                 shared.stop.0.store(false, Relaxed);
                                 probe.searchmoves = vec![bm];
+                                probe.movetime = Some(ms2.max(1));
                                 pool.run(&pos, &keys, &probe, 1, 0, tb_cfg, true, show_wdl, &shared);
                                 let gap = (top - pool.main.best_score) * 100 / search::NORMALIZE_PAWN;
                                 keep = gap <= BOOK_CHECK_MARGIN || cancel.load(Relaxed);
@@ -628,7 +676,7 @@ impl Engine {
             multipv: 1,
             overhead: 10,
             auto_overhead: true,
-            lag: Arc::new(Mutex::new(LagMeter::default())),
+            lag: Arc::new(Mutex::new(LagMeter { spacing: BOOK_MOVE_SPACING_MS, ..LagMeter::default() })),
             show_wdl: false,
             opp_name: String::new(),
             exp: Arc::new(Mutex::new(Experience::empty())),
@@ -642,6 +690,7 @@ impl Engine {
             book_min_weight: 10,
             book_depth: 0,
             book_check: false,
+            book_spacing: BOOK_MOVE_SPACING_MS,
             prep_file: "esper-prep.bin".to_string(),
             prep_dir: "prep".to_string(),
             prep: None,
@@ -828,8 +877,23 @@ impl Engine {
                 let next = self.pos.make(m);
                 let seen = |key: u64| key == next.key || self.keys.contains(&key);
                 let ponder = self.book.as_ref().and_then(|b| b.probe(&next, true, 0, |p| !seen(next.make(p).key)));
-                if self.book_check {
-                    book = Some((m, ponder, telem));
+                // The time lichess would hold an instant move, if any.
+                let spacing = (self.book_spacing > 0 && limits.time[self.pos.stm].is_some())
+                    .then(|| self.lag.lock().unwrap().move_wait())
+                    .filter(|&ms| ms >= BOOK_SPACING_MIN_MS);
+                if self.book_check || spacing.is_some() {
+                    // The spacing window is shared by both searches of a
+                    // check: the second only runs when the first disagrees.
+                    let ms = match spacing {
+                        Some(w) if !self.book_check || w > 2 * book_check_ms(&limits, self.pos.stm) => {
+                            (w * 2 / 3, w - w * 2 / 3)
+                        }
+                        _ => {
+                            let c = book_check_ms(&limits, self.pos.stm);
+                            (c, c)
+                        }
+                    };
+                    book = Some((m, ponder, telem, ms));
                 } else {
                     if !telem.is_empty() {
                         println!("{telem}");
@@ -1310,7 +1374,7 @@ impl Engine {
         limits: Limits,
         silent: bool,
         overhead: u64,
-        book: Option<(Move, Option<Move>, String)>,
+        book: Option<(Move, Option<Move>, String, (u64, u64))>,
     ) {
         self.stop();
         self.cancel.store(false, Relaxed);
@@ -1498,6 +1562,12 @@ impl Engine {
             "bookminweight" => {
                 if let Ok(n) = value.trim().parse::<u32>() {
                     self.book_min_weight = n.min(100);
+                }
+            }
+            "bookmovespacing" => {
+                if let Ok(n) = value.trim().parse::<u64>() {
+                    self.book_spacing = n.min(5000);
+                    self.lag.lock().unwrap().spacing = self.book_spacing;
                 }
             }
             "bookdepth" => {
@@ -1893,6 +1963,7 @@ impl Engine {
                 println!("option name PrepFile type string default esper-prep.bin");
                 println!("option name PrepDir type string default prep");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
+                println!("option name BookMoveSpacing type spin default {BOOK_MOVE_SPACING_MS} min 0 max 5000");
                 println!("option name UCI_LimitStrength type check default false");
                 println!(
                     "option name UCI_Elo type spin default {} min {} max {}",
