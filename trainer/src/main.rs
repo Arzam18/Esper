@@ -464,6 +464,7 @@ fn main() {
         Some("pack") => pack(&args[1..]),
         Some("eval") => eval(&args[1..]),
         Some("heads") => heads(&args[1..]),
+        Some("sample") => sample(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = result {
@@ -497,6 +498,10 @@ const USAGE: &str = "usage:
   esper-trainer heads binpack=FILE[,...] [positions=20000000] [min-share=0.1]
                       how the training positions divide over the kinds of position heads=1
                       tells apart, and the list of those at least min-share percent of them
+  esper-trainer sample binpack=FILE out=FILE [positions=2000000] [chunks=2000] [threads=8] [seed=0]
+                      training positions from chunks spread evenly over the file, as text:
+                      FEN | score | result | ply | move, with score (the file's own units)
+                      and result (-1, 0, 1) for the side to move; tools/hardpos.py reads it
   buckets=16 with train, pack or eval: 16 king buckets instead of 10
   arch=small with train, pack or eval: the small network instead (768 -> hidden, default 256, x2 -> 1)";
 
@@ -959,5 +964,32 @@ fn heads(args: &[String]) -> Result<(), String> {
     for row in stored.chunks(16) {
         println!("    {}", row.iter().map(|h| format!("{h},")).collect::<Vec<_>>().join(" "));
     }
+    Ok(())
+}
+
+fn sample(args: &[String]) -> Result<(), String> {
+    let (kv, _) = parse(args);
+    let path = kv.get("binpack").ok_or("sample needs binpack=FILE")?;
+    let out = kv.get("out").ok_or("sample needs out=FILE")?;
+    let want: usize = get(&kv, "positions", 2_000_000)?;
+    let chunks: usize = get(&kv, "chunks", 2000)?;
+    let threads: usize = get(&kv, "threads", 8)?;
+    let seed: u64 = get(&kv, "seed", 0)?;
+    if want == 0 || chunks == 0 || threads == 0 {
+        return Err("positions, chunks and threads must be at least 1".into());
+    }
+    let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?);
+    let start = Instant::now();
+    let (mut n, mut kept) = (0u64, 0u64);
+    binpack::sample(path, chunks, want.div_ceil(chunks), threads, seed, keep_binpack_entry, |text, lines, of| {
+        n += lines;
+        kept += of;
+        w.write_all(text.as_bytes()).map_err(|e| format!("{out}: {e}"))
+    })?;
+    w.flush().map_err(|e| format!("{out}: {e}"))?;
+    println!(
+        "{n} positions written to {out}, of {kept} trained on in the chunks read, in {:.0} s",
+        start.elapsed().as_secs_f64()
+    );
     Ok(())
 }

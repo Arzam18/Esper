@@ -323,6 +323,146 @@ where
     should_break
 }
 
+/// Takes up to `per_chunk` positions that `filter` keeps, at random, from each
+/// of `chunks` chunks spread evenly over the file. `emit` gets each chunk's
+/// lines ("FEN | score | result | ply | move"), how many there are, and how
+/// many positions the filter kept in that chunk. The same seed gives the same
+/// positions, in no particular order.
+pub fn sample<T, E>(
+    path: &str,
+    chunks: usize,
+    per_chunk: usize,
+    threads: usize,
+    seed: u64,
+    filter: T,
+    mut emit: E,
+) -> Result<(), String>
+where
+    T: Fn(&TrainingDataEntry) -> bool + Sync,
+    E: FnMut(&str, u64, u64) -> Result<(), String>,
+{
+    let io = |e: std::io::Error| format!("{path}: {e}");
+    let size = std::fs::metadata(path).map_err(io)?.len();
+    let mut file = File::open(path).map_err(io)?;
+    let (mut offsets, mut pos, mut header) = (Vec::new(), 0u64, [0u8; 8]);
+    while pos < size {
+        file.seek(SeekFrom::Start(pos)).map_err(io)?;
+        file.read_exact(&mut header).map_err(io)?;
+        if &header[..4] != b"BINP" {
+            return Err(format!("{path}: no chunk header at byte {pos}"));
+        }
+        offsets.push(pos);
+        pos += 8 + u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()));
+    }
+    let chunks = chunks.min(offsets.len());
+    let picked: Vec<u64> = (0..chunks).map(|i| offsets[(2 * i + 1) * offsets.len() / (2 * chunks)]).collect();
+    println!("{} chunks in {path}, reading {chunks}", offsets.len());
+
+    let (sender, receiver) = mpsc::sync_channel::<(String, u64, u64)>(2 * threads);
+    thread::scope(|s| {
+        for t in 0..threads {
+            let (sender, picked, filter) = (sender.clone(), &picked, &filter);
+            s.spawn(move || {
+                let mut file = File::open(path).unwrap();
+                let mut chunk = Vec::new();
+                for &at in picked.iter().skip(t).step_by(threads) {
+                    file.seek(SeekFrom::Start(at)).unwrap();
+                    // Nothing is read past the chunk, so the file needs no buffering.
+                    assert!(read_chunk_into(&mut file, &mut chunk).unwrap());
+                    let mut state = (seed ^ at).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                    let (mut kept, mut lines) = (0u64, Vec::<String>::with_capacity(per_chunk));
+                    let mut reader = ChunkReader::default();
+                    while reader.has_next(&chunk) {
+                        let entry = reader.next(&chunk);
+                        if !filter(&entry) {
+                            continue;
+                        }
+                        kept += 1;
+                        // Reservoir sampling: every kept position is equally likely.
+                        if lines.len() < per_chunk {
+                            lines.push(entry_line(&entry));
+                            continue;
+                        }
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let i = (u128::from(state) * u128::from(kept)) >> 64;
+                        if i < per_chunk as u128 {
+                            lines[i as usize] = entry_line(&entry);
+                        }
+                    }
+                    let n = lines.len() as u64;
+                    if sender.send((lines.concat(), n, kept)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        // Dropping the receiver on an error ends the threads.
+        for (text, lines, kept) in receiver {
+            emit(&text, lines, kept)?;
+        }
+        Ok(())
+    })
+}
+
+/// Castling and en passant rights are left out: the network does not see them.
+fn entry_line(entry: &TrainingDataEntry) -> String {
+    let mut board = ['\0'; 64];
+    for (color, letters) in [(Color::White, "PNBRQK"), (Color::Black, "pnbrqk")] {
+        let types = [
+            PieceType::Pawn,
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+            PieceType::King,
+        ];
+        for (pt, letter) in types.into_iter().zip(letters.chars()) {
+            let mut bb = entry.pos.pieces_bb_color(color, pt).bits();
+            while bb != 0 {
+                board[bb.trailing_zeros() as usize] = letter;
+                bb &= bb - 1;
+            }
+        }
+    }
+    let mut line = String::with_capacity(96);
+    for rank in (0..8).rev() {
+        let mut empty = 0;
+        for file in 0..8 {
+            let c = board[rank * 8 + file];
+            if c == '\0' {
+                empty += 1;
+                continue;
+            }
+            if empty > 0 {
+                line.push_str(&empty.to_string());
+                empty = 0;
+            }
+            line.push(c);
+        }
+        if empty > 0 {
+            line.push_str(&empty.to_string());
+        }
+        if rank > 0 {
+            line.push('/');
+        }
+    }
+    let square = |i: u32| format!("{}{}", (b'a' + (i % 8) as u8) as char, i / 8 + 1);
+    let stm = if entry.pos.side_to_move().ordinal() == 0 { 'w' } else { 'b' };
+    let (from, to) = (entry.mv.from().index() as u32, entry.mv.to().index() as u32);
+    line.push_str(&format!(
+        " {stm} - - 0 1 | {} | {} | {} | {}{}\n",
+        entry.score,
+        entry.result,
+        entry.ply,
+        square(from),
+        square(to)
+    ));
+    line
+}
+
 /// Fisher-Yates with a time-seeded xorshift, as bullet's loader does with
 /// oorandom.
 fn shuffle(data: &mut [ChessBoard]) {
