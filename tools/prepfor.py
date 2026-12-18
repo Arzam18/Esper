@@ -29,7 +29,7 @@ from collections import defaultdict
 import chess, chess.polyglot
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from repertoire import FLOOR, PLIES, PRIOR, SOUND, UNTRIED, raw_move, share_best
+from repertoire import FLOOR, PLIES, PRIOR, SOUND, START, UNTRIED, raw_move, share_best
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIN_GAMES = 20    # games through a position before its weights are touched
@@ -138,6 +138,9 @@ def prepare(name, args, reader, general):
         table[key] = {r: max(1, round(10000 * s / norm)) for r, s in zip(raws, share)}
         changes.append((max(abs(s / norm - cands[r] / top) for r, s in zip(raws, share)) * total, key))
 
+    # The first move is left to the book (see FIRST_MOVES in tools/repertoire.py).
+    table.pop(START, None)
+    changes = [c for c in changes if c[1] != START]
     out = os.path.join(args.out, "prep", name.lower() + ".bin")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "wb") as f:

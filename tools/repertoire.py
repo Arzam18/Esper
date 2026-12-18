@@ -46,6 +46,17 @@ FLOOR = 0.04      # the least share of a sound move
 UNTRIED = 15      # games before a move may be played more often than the book plays it
 SPREAD = 0.45     # standard deviation of one game's outcome (win 1, draw 0, loss -1)
 PLIES = 40
+# The first move is not learned. esper-prep.bin plays these shares from the
+# start position, so the engine opens with all four; a prep/NAME.bin has no
+# start position, so against a known opponent the book's weights pick it.
+FIRST_MOVES = {"e2e4": 0.35, "d2d4": 0.35, "g1f3": 0.15, "c2c4": 0.15}
+START = chess.polyglot.zobrist_hash(chess.Board())
+
+
+def first_moves():
+    """{raw: share} for the start position, from FIRST_MOVES."""
+    board = chess.Board()
+    return {raw_move(board, chess.Move.from_uci(u)): s for u, s in FIRST_MOVES.items()}
 
 
 def fetch(name, limit, cache):
@@ -196,7 +207,9 @@ def main():
             top = sum(book[key].values())
             for raw, s in got[0].items():
                 changes.append((abs(s - book[key][raw] / top) * sum(count(pool.get((key, r), [0, 0, 0])) for r in book[key]), key, raw))
+    general[START] = first_moves()
     n = write(os.path.join(args.out, "esper-prep.bin"), general)
+    general.pop(START)
     print(f"esper-prep.bin: {n} positions, from the games against opponents rated {args.min_rating}+")
 
     def san(key, raw):
@@ -228,6 +241,7 @@ def main():
             got = weights(key, stats, OPP_PRIOR, lambda r, mean: prior[r] if prior else mean, MIN_OPP)
             if got:
                 table[key] = got[0]
+        table.pop(START, None)
         write(os.path.join(args.out, "prep", opp + ".bin"), table)
         made += 1
     print(f"prep/: {made} opponents with {args.min_opponent}+ games")
