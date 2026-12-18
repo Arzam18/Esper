@@ -124,10 +124,11 @@ def seeded(paths, entries, by_key):
         with open(path, errors="replace") as f:
             while (game := chess.pgn.read_game(f)) is not None:
                 board = game.board()
+                # Not only up to the first gap: a prep move or a search can step
+                # past a position the book lacks and land back in the book.
                 for m in game.mainline_moves():
-                    if not book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
-                        break
-                    fens.append(board.fen())
+                    if book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
+                        fens.append(board.fen())
                     board.push(m)
     return list(dict.fromkeys(fens))
 
@@ -235,12 +236,14 @@ class Pass:
         self.params = {k: getattr(args, k) for k in JUDGE}
         self.entries, self.by_key = read_book(args.book)
         self.todo = walk(self.entries, self.by_key, args.reach, args.min_weight)
+        # Every position along the seed games, including those the walk reaches
+        # anyway, so that --only keeps them too.
+        seeds = set(seeded(args.seed, self.entries, self.by_key)) if args.seed else set()
         if args.seed:
             have = {fen for _, fen in self.todo}
-            extra = [(0.0, fen) for fen in seeded(args.seed, self.entries, self.by_key) if fen not in have]
+            extra = [(0.0, fen) for fen in sorted(seeds) if fen not in have]
             print(f"{len(extra)} more positions from the games in {len(args.seed)} PGN files", flush=True)
             self.todo = extra + self.todo
-        seeds = {fen for p, fen in self.todo if p == 0.0} if args.seed else set()
         # fen -> {"scores": {uci: centipawns for the side to move}, "best": [uci, cp]}, the
         # best move scored in the same search as the book moves (a lone search scores differently);
         # a cached line counts only at this depth or more, and later lines add to earlier ones.
