@@ -155,6 +155,9 @@ const RACE_MIN_SHARE: f64 = 60.0;
 /// limits let a 60+1 game spend 14 s of a 32 s clock on a recapture (two ways
 /// to take, best move flipping between them) and lose on time.
 const TM_GUARD: bool = true;
+/// The target of a search with no earlier one this game is at most this many
+/// times soft.
+const FIRST_SEARCH_MAX_SOFT: f64 = 2.0;
 /// Stockfish's time allocation and stopping rule (with a fixed clock reserve)
 /// instead of the snappy scheme.
 const SF_TIME_MANAGEMENT: bool = true;
@@ -3774,6 +3777,14 @@ impl Searcher {
                     high_effort = high_effort.min(0.55);
                 }
                 let mut total = self.soft_ms as f64 * falling * reduction * instability * high_effort;
+                if self.prev_avg_score == NONE {
+                    // No earlier search this game (the first move, or the first out
+                    // of the book): falling and reduction sit at their largest
+                    // defaults. Out of book at 14... in a quiet position that let
+                    // the target reach 5.9x soft and spend 18.4 s of a 70 s clock
+                    // on the move depth 7 had already found.
+                    total = total.min(FIRST_SEARCH_MAX_SOFT * self.soft_ms as f64);
+                }
                 if root_moves.len() == 1 {
                     // A forced move needs no thought, only a reply to ponder on.
                     total = total.min((self.soft_ms as f64 * 0.1).clamp(1.0, 100.0));
