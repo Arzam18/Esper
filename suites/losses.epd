@@ -30,3 +30,14 @@ r1b2bk1/pp3pp1/4rn1p/q2pN3/P1pP4/2P1P1BP/1QB2PP1/R3R1K1 b - - bm Ra6; am Rb6; id
 2r3k1/pp3pp1/1r1bbn1p/q2pN3/P1pP4/2P1PPBP/2BQR1P1/R5K1 b - - bm Re8; am Ne8; id "ke4oKOYJ.49";
 2r1n1k1/pp3pp1/1r1bb2p/q2pN3/P1pP3B/2P1PP1P/2BQR1P1/R5K1 b - - bm Nf6; am Nc7; id "ke4oKOYJ.51";
 5rk1/ppn2pp1/1r1bb2p/q2pN3/P1pP3B/2P1PP1P/2B1R1P1/4QRK1 b - - bm Rb3; am f6; id "ke4oKOYJ.55";
+#
+# UM3icxr4 (blitz 3+0, 2026-12-18, Esper 3.4.2 as Black vs b23lrs3qvp4m): 23...b4 closed
+# the queenside and freed White's rook and h-pawn for h4-h5-h6 with Bh6 and Qg4 against
+# the king. Esper (3 threads) rated b4, Bd5 and Qa5 within 5 cp at depth 20-24 and played
+# b4 after 9.9 s; with 60 s it switched to Bd5 only at depth 35 (32.6 s). Stockfish
+# (8 threads, 20 s): Bd5 -0.35 (depth 30), Qa5 -1.06, b4 -1.15 (depth 26).
+2rq1rk1/1b2bp1p/p3p1pB/1p2P3/P1nP2Q1/1R6/5PPP/R3NBK1 b - - bm Bd5; am b4; id "UM3icxr4.45";
+# YhS6UzCf (Esperimental, 3+2, lost as Black vs Cheszter): the book's only move here
+# was 4...Bg7 (weight 10000); 5.d5 gains space with tempo and Esper sat at -1.1 to
+# -2 from then on. Stockfish (8 threads, 8 s): cxd4 -0.34, d6 -1.09, Bg7 -1.37.
+r1bqkbnr/pp1ppp1p/2n3p1/2p5/3PP3/2N5/PPP1NPPP/R1BQKB1R b KQkq - bm cxd4; am Bg7; id "YhS6UzCf.7";

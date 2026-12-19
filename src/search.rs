@@ -155,6 +155,29 @@ const RACE_MIN_SHARE: f64 = 60.0;
 /// limits let a 60+1 game spend 14 s of a 32 s clock on a recapture (two ways
 /// to take, best move flipping between them) and lose on time.
 const TM_GUARD: bool = true;
+/// The lag reserve may leave no less than this share of the clock to plan
+/// with. A reserve larger than the clock cannot be paid by moving fast: the
+/// game is lost on time unless the lag drops, and lag that high is usually a
+/// passing burst (a server's opening moves, an arena start). Planning with
+/// nothing then loses on the board instead: at 1+0 a lag of 0.6-1.3 s a move
+/// over moves 4-12 was learned as 1163 ms, its reserve for 74 moves came to
+/// 86 s against 56 s on the clock, and 8...Qa5+ was played from a 1 ms,
+/// depth-1 search, a 4-pawn blunder the engine avoids at depth 4. A tenth
+/// leaves a long game's late, genuinely lag-starved moves nearly as they were.
+const LAG_MIN_TIME_LEFT_SHARE: f64 = 0.1;
+
+/// The time to plan with once `lag_reserve` is set aside from the clock `t`
+/// and the increments still expected, and whether the reserve was cut down to
+/// leave `LAG_MIN_TIME_LEFT_SHARE` of the clock.
+fn lag_time_left(t: f64, inc: f64, mtg: f64, lag_reserve: f64) -> (f64, bool) {
+    let left = t + inc * (mtg - 1.0) - lag_reserve;
+    let floor = LAG_MIN_TIME_LEFT_SHARE * t;
+    (left.max(floor).max(1.0), left < floor)
+}
+
+/// The target of a search with no earlier one this game is at most this many
+/// times soft.
+const FIRST_SEARCH_MAX_SOFT: f64 = 2.0;
 /// Stockfish's time allocation and stopping rule (with a fixed clock reserve)
 /// instead of the snappy scheme.
 const SF_TIME_MANAGEMENT: bool = true;
@@ -1602,17 +1625,27 @@ impl Searcher {
                     mtg
                 };
                 let lag_reserve = overhead * (2.0 + lag_moves);
-                let time_left = (t + inc * (mtg - 1.0) - lag_reserve).max(1.0);
+                let (time_left, lag_starved) = lag_time_left(t, inc, mtg, lag_reserve);
                 let (mut opt_scale, max_scale);
                 if limits.movestogo.is_none() {
-                    if self.orig_time_adjust < 0.0 {
-                        self.orig_time_adjust = 0.3272 * time_left.log10() - 0.4141;
-                    }
+                    // Stockfish fixes this from the first search of the game.
+                    // A first search planned with a clock the lag reserve has
+                    // eaten would hold every later move of the game to a
+                    // smaller share: it is used for that search only.
+                    let time_adjust = if self.orig_time_adjust < 0.0 {
+                        let a = 0.3272 * time_left.log10() - 0.4141;
+                        if !lag_starved {
+                            self.orig_time_adjust = a;
+                        }
+                        a
+                    } else {
+                        self.orig_time_adjust
+                    };
                     let log_t = (t / 1000.0).log10();
                     let opt_c = (0.0029869 + 0.00033554 * log_t).min(0.004905);
                     let max_c = (3.3744 + 3.0608 * log_t).max(3.1441);
                     opt_scale = (0.012112 + (ply + 3.22713).powf(0.46866) * opt_c).min(0.19404 * t / time_left)
-                        * self.orig_time_adjust;
+                        * time_adjust;
                     max_scale = (max_c + ply / 12.352).min(6.873);
                 } else {
                     opt_scale = ((0.88 + ply / 116.4) / mtg).min(0.88 * t / time_left);
@@ -3774,6 +3807,14 @@ impl Searcher {
                     high_effort = high_effort.min(0.55);
                 }
                 let mut total = self.soft_ms as f64 * falling * reduction * instability * high_effort;
+                if self.prev_avg_score == NONE {
+                    // No earlier search this game (the first move, or the first out
+                    // of the book): falling and reduction sit at their largest
+                    // defaults. Out of book at 14... in a quiet position that let
+                    // the target reach 5.9x soft and spend 18.4 s of a 70 s clock
+                    // on the move depth 7 had already found.
+                    total = total.min(FIRST_SEARCH_MAX_SOFT * self.soft_ms as f64);
+                }
                 if root_moves.len() == 1 {
                     // A forced move needs no thought, only a reply to ponder on.
                     total = total.min((self.soft_ms as f64 * 0.1).clamp(1.0, 100.0));
@@ -4213,6 +4254,23 @@ mod tests {
             best_seldepth: depth as usize,
             best_pv: vec![Move(mv); pv_len],
         }
+    }
+
+    #[test]
+    fn lag_reserve_leaves_a_share_of_the_clock() {
+        // dxN4Wo6w ply 15: 56.4 s at 1+0, move 8, 1163 ms learned lag,
+        // reserved for 72 moves plus 2: 86 s, more than the clock.
+        let (left, starved) = lag_time_left(56_390.0, 0.0, 50.0, 1163.0 * 74.0);
+        assert!(starved);
+        assert!((left - 5_639.0).abs() < 1.0);
+        // An ordinary reserve is left alone: 60 s, 100 ms over 79 moves.
+        let (left, starved) = lag_time_left(60_000.0, 0.0, 50.0, 100.0 * 81.0);
+        assert!(!starved);
+        assert_eq!(left, 60_000.0 - 8_100.0);
+        // A late, low clock with real lag keeps most of its reserve.
+        let (left, starved) = lag_time_left(10_000.0, 0.0, 50.0, 190.0 * 52.0);
+        assert!(starved);
+        assert_eq!(left, 1_000.0);
     }
 
     #[test]

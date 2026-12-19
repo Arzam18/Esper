@@ -124,10 +124,11 @@ def seeded(paths, entries, by_key):
         with open(path, errors="replace") as f:
             while (game := chess.pgn.read_game(f)) is not None:
                 board = game.board()
+                # Not only up to the first gap: a prep move or a search can step
+                # past a position the book lacks and land back in the book.
                 for m in game.mainline_moves():
-                    if not book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
-                        break
-                    fens.append(board.fen())
+                    if book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
+                        fens.append(board.fen())
                     board.push(m)
     return list(dict.fromkeys(fens))
 
@@ -160,6 +161,8 @@ def add_args(ap):
                     help="judge only the positions the walk and --seed reach, not every position in --cache")
     ap.add_argument("--seed", nargs="*", default=[], metavar="PGN",
                     help="also judge every book position along these games, however rarely reached")
+    ap.add_argument("--only", metavar="FILE",
+                    help="judge only the positions whose FEN is a line of FILE (reached or not), and those --seed reaches")
 
 
 def settle(board, moves, d, params, search):
@@ -233,9 +236,12 @@ class Pass:
         self.params = {k: getattr(args, k) for k in JUDGE}
         self.entries, self.by_key = read_book(args.book)
         self.todo = walk(self.entries, self.by_key, args.reach, args.min_weight)
+        # Every position along the seed games, including those the walk reaches
+        # anyway, so that --only keeps them too.
+        seeds = set(seeded(args.seed, self.entries, self.by_key)) if args.seed else set()
         if args.seed:
             have = {fen for _, fen in self.todo}
-            extra = [(0.0, fen) for fen in seeded(args.seed, self.entries, self.by_key) if fen not in have]
+            extra = [(0.0, fen) for fen in sorted(seeds) if fen not in have]
             print(f"{len(extra)} more positions from the games in {len(args.seed)} PGN files", flush=True)
             self.todo = extra + self.todo
         # fen -> {"scores": {uci: centipawns for the side to move}, "best": [uci, cp]}, the
@@ -257,6 +263,12 @@ class Pass:
                      and playable(self.moves(chess.Board(fen)), args.min_weight)]
             print(f"{len(extra)} more positions from earlier passes in {args.cache}", flush=True)
             self.todo = self.todo + extra
+        if getattr(args, "only", None):
+            keep = {line.strip() for line in open(args.only) if line.strip()}
+            have = {fen for _, fen in self.todo}
+            self.todo = [(p, fen) for p, fen in self.todo if fen in keep or fen in seeds] + \
+                [(0.0, fen) for fen in sorted(keep) if fen not in have and playable(self.moves(chess.Board(fen)), args.min_weight)]
+            print(f"{len(self.todo)} positions kept by --only {args.only} and --seed", flush=True)
         self.new = [(p, fen) for p, fen in self.todo if self.judge(fen, None) is None]
         print(f"{len(self.entries)} book entries; {len(self.todo)} positions reached at least {args.reach:g} "
               f"of the time; {len(self.new)} need searching", flush=True)

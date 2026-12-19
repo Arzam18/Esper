@@ -1987,14 +1987,12 @@ impl Engine {
             "stop" => {
                 if self.ponder_book.take().is_some() {
                     // Stopped while waiting on a book position: a move is still owed.
+                    // A `stop` while pondering is a ponder miss and the GUI throws
+                    // this move away, so it gets no book telemetry: shinkansen
+                    // pinned such a line on the next real search, which then read
+                    // as a book move after an 18 s think.
                     match self.book_pick() {
-                        Some((m, from)) => {
-                            let telem = self.book_telemetry(m, &from);
-                            if !telem.is_empty() {
-                                println!("{telem}");
-                            }
-                            println!("bestmove {}", self.pos.move_to_uci(m))
-                        }
+                        Some((m, _)) => println!("bestmove {}", self.pos.move_to_uci(m)),
                         None => println!("bestmove 0000"),
                     }
                 } else {
