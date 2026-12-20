@@ -203,6 +203,7 @@ pub struct Config {
     pub final_lr: f32,
     pub wdl: f32,
     pub eval_scale: f32,
+    pub loss: Loss,
     pub threads: usize,
     pub save_rate: usize,
     /// Quantisation-aware training, as `qat=1` for the plain network: the
@@ -227,6 +228,35 @@ fn inputs(psqt: &ChessBucketsMirrored, extras: Extras) -> ModelInputs<Inputs> {
         .add_dense("targets", (1, 1))
 }
 
+/// What training minimises.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Loss {
+    /// `loss=squared` (the default): (sigmoid(output) - target)^2, the target
+    /// a sigmoid of the score blended with the game result.
+    Squared,
+    /// `loss=sf`: Stockfish's (nnue-pytorch), with the constants of its
+    /// threats recipe. Output and score each become a win share through their
+    /// own pair of offset sigmoids, which is flatter around equal scores than
+    /// one sigmoid; the error is raised to `SF_POWER` and counts `SF_ASYMMETRY`
+    /// more where the network is above the target.
+    Stockfish,
+}
+
+/// `loss=sf` constants, in binpack score units (the output is in the same
+/// units once multiplied by the eval scale).
+const SF_IN_OFFSET: f32 = 285.270_63;
+const SF_IN_SCALING: f32 = 295.653_95;
+const SF_OUT_OFFSET: f32 = 366.0;
+const SF_OUT_SCALING: f32 = 228.0;
+const SF_POWER: f32 = 2.434_040_2;
+const SF_ASYMMETRY: f32 = 0.228_668_87;
+
+/// `loss=sf`'s win share of a score: 0.5 at 0, flatter there than a sigmoid.
+fn sf_share(score: f32, offset: f32, scaling: f32) -> f32 {
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    0.5 * (1.0 + sigmoid((score - offset) / scaling) - sigmoid((-score - offset) / scaling))
+}
+
 fn definition(
     inputs: &ModelInputs<Inputs>,
     hl: usize,
@@ -234,6 +264,8 @@ fn definition(
     qat: bool,
     dual: bool,
     extras: Extras,
+    loss: Loss,
+    eval_scale: f32,
 ) -> ModelDefinition {
     let (t_in, ob) = (extras.threat_inputs(), extras.head_count());
     ModelDefinition::build(inputs, |builder, (((((stm_p, ntm_p), stm_t), ntm_t), output_buckets), target)| {
@@ -289,7 +321,15 @@ fn definition(
         } else {
             l3.forward(y.screlu()).select(output_buckets)
         };
-        let loss = out.sigmoid().squared_error(target);
+        let loss = match loss {
+            Loss::Squared => out.sigmoid().squared_error(target),
+            Loss::Stockfish => {
+                let (k, o) = (eval_scale / SF_IN_SCALING, SF_IN_OFFSET / SF_IN_SCALING);
+                let share = ((out * k - o).sigmoid() - (out * -k - o).sigmoid() + 1.0) * 0.5;
+                let diff = share - target;
+                diff.abs_pow(SF_POWER) + diff.relu().abs_pow(SF_POWER) * SF_ASYMMETRY
+            }
+        };
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), out)])
     })
 }
@@ -382,6 +422,7 @@ fn mapper(
     eval_scale: f32,
     wdl: f32,
     extras: Extras,
+    loss: Loss,
 ) -> ModelInputsMapper<ChessBoard> {
     let heads = head_map();
     ModelInputsMapper::build(inputs, move |pos, _, (((((stm_p, ntm_p), stm_t), ntm_t), bucket), target)| {
@@ -401,7 +442,10 @@ fn mapper(
         } else {
             i32::from(MaterialCount::<OUTPUT_BUCKETS>.bucket(pos))
         };
-        let score = 1.0 / (1.0 + (-f32::from(pos.score) / eval_scale).exp());
+        let score = match loss {
+            Loss::Squared => 1.0 / (1.0 + (-f32::from(pos.score) / eval_scale).exp()),
+            Loss::Stockfish => sf_share(f32::from(pos.score), SF_OUT_OFFSET, SF_OUT_SCALING),
+        };
         let result = f32::from(pos.result) / 2.0;
         target[0] = wdl * result + (1.0 - wdl) * score;
     })
@@ -410,8 +454,8 @@ fn mapper(
 /// The optimiser for the network, with its weight limits. A macro because its
 /// type names the GPU backend, which differs by platform.
 macro_rules! optimiser {
-    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr, $dual:expr, $extras:expr) => {{
-        let defn = definition($inputs, $hl, $ib, $qat, $dual, $extras);
+    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr, $dual:expr, $extras:expr, $loss:expr, $eval_scale:expr) => {{
+        let defn = definition($inputs, $hl, $ib, $qat, $dual, $extras, $loss, $eval_scale);
         let weights = ModelWeights::new(&defn, 0x5EED);
         let device = DefaultDevice::new(0).unwrap();
         let mut optimiser = Optimiser::<_, ScaledAdamW<_>>::new(defn, weights, device, ScaledAdamWParams::default()).unwrap();
@@ -449,7 +493,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     let psqt = ChessBucketsMirrored::new(cfg.layout);
     let ib = get_num_buckets(&cfg.layout);
     let inputs = inputs(&psqt, cfg.extras);
-    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat, cfg.dual, cfg.extras);
+    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat, cfg.dual, cfg.extras, cfg.loss, cfg.eval_scale);
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
@@ -487,7 +531,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     train(
         &mut optimiser,
         schedule,
-        ReadMapLoader::new(reader, mapper(&inputs, psqt, cfg.eval_scale, cfg.wdl, cfg.extras), cfg.threads as u8),
+        ReadMapLoader::new(reader, mapper(&inputs, psqt, cfg.eval_scale, cfg.wdl, cfg.extras, cfg.loss), cfg.threads as u8),
         |_, _, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
@@ -513,14 +557,14 @@ pub fn eval(
 ) -> Result<Vec<f32>, String> {
     let psqt = ChessBucketsMirrored::new(layout);
     let inputs = inputs(&psqt, extras);
-    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat, dual, extras);
+    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat, dual, extras, Loss::Squared, SCALE as f32);
     optimiser
         .load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin"))
         .map_err(|e| format!("{ckpt}: {e:?}"))?;
     let device = optimiser.device();
     let mut evaluator = ModelEvaluator::new(optimiser.definition(), device.clone()).map_err(|e| format!("{e:?}"))?;
     evaluator.load_device_weights(optimiser.weights()).map_err(|e| format!("{e:?}"))?;
-    let mapper = mapper(&inputs, psqt, SCALE as f32, 0.0, extras);
+    let mapper = mapper(&inputs, psqt, SCALE as f32, 0.0, extras, Loss::Squared);
     let pool = HostPool::new(device.clone());
     let mut out = Vec::new();
     for fen in fens {

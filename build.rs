@@ -7,11 +7,11 @@ fn main() {
     // The networks are stored in Git LFS. Without git-lfs the checkout holds a
     // small pointer file instead, which src/nnue.rs would embed and then reject
     // at run time with a confusing "unsupported network file version".
-    println!("cargo:rerun-if-changed=all600.esprnet");
-    if let Ok(head) = std::fs::read("all600.esprnet").map(|d| d[..d.len().min(64)].to_vec()) {
+    println!("cargo:rerun-if-changed=bt4sf-440.esprnet");
+    if let Ok(head) = std::fs::read("bt4sf-440.esprnet").map(|d| d[..d.len().min(64)].to_vec()) {
         if head.starts_with(b"version https://git-lfs") {
             panic!(
-                "all600.esprnet is a Git LFS pointer, not the network. Install git-lfs, then run \
+                "bt4sf-440.esprnet is a Git LFS pointer, not the network. Install git-lfs, then run \
                  `git lfs install && git lfs pull` in the repository and build again."
             );
         }
