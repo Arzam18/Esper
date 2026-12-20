@@ -75,8 +75,8 @@ if [ -n "${PGO_NETS+set}" ]; then
 else
     nets=()
     for f in *.nnue *.esprnet; do
-        # all600.esprnet is the embedded network, already trained on above.
-        [ "$f" = all600.esprnet ] || nets+=("$f")
+        # bt4sf-440.esprnet is the embedded network, already trained on above.
+        [ "$f" = bt4sf-440.esprnet ] || nets+=("$f")
     done
 fi
 bench_net() { printf 'setoption name EvalFile value %s\nbench %s\nquit\n' "$1" "$2" | "$gen" > /dev/null; }

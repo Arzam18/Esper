@@ -477,6 +477,7 @@ const USAGE: &str = "usage:
   esper-trainer convert out=FILE IN...          datagen text or train.py .packed -> bulletformat
   esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
                       [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N] [stop=N]
+                      [loss=sf]  (arch=threats with binpack=: Stockfish's loss, not squared error)
                       [qat=1]  (train with the engine's rounding simulated; best for the
                       last superbatches, resumed from a checkpoint trained without it)
   esper-trainer train binpack=FILE_OR_DIR[,...] [buffer-mb=4096] [units-per-cp=2.7] ...
@@ -692,6 +693,12 @@ fn train(args: &[String]) -> Result<(), String> {
     let initial_lr: f32 = get(&kv, "lr", 0.001)?;
     let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
     let wdl: f32 = get(&kv, "wdl", 0.75)?;
+    let loss = match kv.get("loss").map(String::as_str) {
+        None | Some("squared") => threat_net::Loss::Squared,
+        Some("sf") if with_threats(&kv) && !binpacks.is_empty() => threat_net::Loss::Stockfish,
+        Some("sf") => return Err("loss=sf is for arch=threats with binpack= data".into()),
+        Some(v) => return Err(format!("unknown loss={v}: squared or sf")),
+    };
     let threads: usize = get(&kv, "threads", 4)?;
     let save_rate: usize = get(&kv, "save", 10)?;
     let start: usize = get(&kv, "start", 1)?;
@@ -741,6 +748,7 @@ fn train(args: &[String]) -> Result<(), String> {
                     final_lr,
                     wdl,
                     eval_scale: SCALE as f32 * units_per_cp,
+                    loss,
                     threads,
                     save_rate,
                 };
