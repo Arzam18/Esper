@@ -36,13 +36,13 @@ pub(crate) const MAX_THREATS: usize = 256;
 
 /// The default network: Esper's own king-bucketed net, embedded with the
 /// `embed` feature.
-pub const DEFAULT_NET_NAME: &str = "bt4sf-440.esprnet";
+pub const DEFAULT_NET_NAME: &str = "bt4sf-850.esprnet";
 /// Stockfish's network. It is not embedded: `setoption name EvalFile value
 /// <stockfish>` reads it from the working directory or beside the executable.
 pub const STOCKFISH_NET_NAME: &str = "nn-f12a5c2e781c.nnue";
 
 #[cfg(feature = "embed")]
-static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bt4sf-440.esprnet"));
+static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bt4sf-850.esprnet"));
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -372,7 +372,7 @@ impl Network {
         })
     }
 
-    /// The network embedded in the executable, `bt4sf-440.esprnet` (if built with
+    /// The network embedded in the executable, `bt4sf-850.esprnet` (if built with
     /// the `embed` feature).
     pub fn embedded() -> Option<Result<Network, String>> {
         #[cfg(feature = "embed")]

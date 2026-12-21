@@ -11,7 +11,7 @@ embed-resource = "3"
 
 [features]
 default = ["embed", "book"]
-# Embed the default network (bt4sf-440.esprnet) in the binary so the engine is a
+# Embed the default network (bt4sf-850.esprnet) in the binary so the engine is a
 # single standalone file. Stockfish's network is never embedded: `EvalFile
 # <stockfish>` reads nn-f12a5c2e781c.nnue from the working directory or next to
 # the binary.
