@@ -74,6 +74,10 @@ is done the same command fetches the searches into --cache and writes --out:
 
     mac$    python3 -I tools/fleet.py bookclean --via me@vps --reach 0.0001 --seed games/*.pgn
 
+With --look (each move checked by searching past the replies to it) that takes
+a few runs one after the other, which the command queues itself; the workers
+need no update for it.
+
 Ctrl-C only stops watching; run the command again to carry on or collect.
 
 Safety: a worker builds and runs whatever source the hub hands it, and the
@@ -1347,54 +1351,64 @@ def spsa_main(args):
         link.close()
 
 
+def book_batch(args, run, kind, depth, todo):
+    """Have the workers search one batch of a book pass, and keep the searches. False if it is not done yet."""
+    positions = []
+    for fen, moves in todo:
+        known = (run.done.get(fen) if kind == "book" else None) or {"scores": {}, "best": None}
+        positions.append({"fen": fen, "moves": [[m.uci(), w] for _, m, w in moves],
+                          "known": {"scores": known["scores"], "best": known["best"]}})
+    signature = {"kind": "book", "params": run.search_params(kind, depth), "positions": positions}
+    spec = dict(signature, id=hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:40],
+                names={"book": os.path.basename(args.book) + {"replies": " replies", "after": " look-ahead"}.get(kind, "")},
+                threads=args.threads, hash=args.hash, batch=args.batch, lease=args.lease)
+    link = Link(args)
+    try:
+        answer = send_spec(link, spec, {})
+        print(f"book clean {answer['id']}: {answer['note']}\n  {len(positions)} positions to search at depth "
+              f"{depth}, {args.batch} to a task, Stockfish with {args.threads} threads", flush=True)
+        if not answer.get("summary") and not args.no_follow:
+            follow(link, answer["id"], args.report)
+        state = link.json(f"/status/{answer['id']}")["state"]
+        if state != "finished":
+            print(f"the run is {state}; run this command again later to fetch its searches and carry on")
+            return False
+        with link.open(f"/book/{answer['id']}", timeout=900) as r:
+            lines = [json.loads(line) for line in r.read().decode().splitlines() if line.strip()]
+    finally:
+        link.close()
+    path = args.cache if kind == "book" else args.look_cache
+    have = set()
+    if os.path.exists(path):
+        with open(path) as f:
+            have = {line.strip() for line in f}
+    added = 0
+    with open(path, "a") as f:
+        for line in lines:
+            for rec in line["records"]:
+                _, text = run.absorb(kind, rec)
+                if text not in have:
+                    f.write(text + "\n")
+                    have.add(text)
+                    added += 1
+    print(f"{added} searches from {len(lines)} positions added to {path}", flush=True)
+    return True
+
+
 def bookclean_main(args):
     """Hand a tools/bookclean.py pass to the workers; once it is done, merge their searches and write the book."""
     bc = load_bookclean()
     run = bc.Pass(args)
-    if run.new:
-        positions = []
-        for _, fen in run.new:
-            board = __import__("chess").Board(fen)
-            known = run.done.get(fen) or {"scores": {}, "best": None}
-            positions.append({"fen": fen, "moves": [[m.uci(), w] for _, m, w in run.moves(board)],
-                              "known": {"scores": known["scores"], "best": known["best"]}})
-        signature = {"kind": "book", "params": run.params, "positions": positions}
-        spec = dict(signature, id=hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:40],
-                    names={"book": os.path.basename(args.book)}, threads=args.threads, hash=args.hash,
-                    batch=args.batch, lease=args.lease)
-        link = Link(args)
-        try:
-            answer = send_spec(link, spec, {})
-            print(f"book clean {answer['id']}: {answer['note']}\n  {len(positions)} positions to search at depth "
-                  f"{args.depth}, {args.batch} to a task, Stockfish with {args.threads} threads", flush=True)
-            if not answer.get("summary") and not args.no_follow:
-                follow(link, answer["id"], args.report)
-            state = link.json(f"/status/{answer['id']}")["state"]
-            if state != "finished":
-                print(f"the run is {state}; run this command again later to fetch its searches and write the book")
-                return
-            with link.open(f"/book/{answer['id']}", timeout=900) as r:
-                lines = [json.loads(line) for line in r.read().decode().splitlines() if line.strip()]
-        finally:
-            link.close()
-        have = set()
-        if os.path.exists(args.cache):
-            with open(args.cache) as f:
-                have = {line.strip() for line in f}
-        added = 0
-        with open(args.cache, "a") as f:
-            for line in lines:
-                for rec in line["records"]:
-                    text = json.dumps(rec)
-                    bc.add_record(run.done, rec, args.depth)
-                    if text not in have:
-                        f.write(text + "\n")
-                        have.add(text)
-                        added += 1
-        print(f"{added} searches from {len(lines)} positions added to {args.cache}", flush=True)
-        left = [fen for _, fen in run.new if run.judge(fen, None) is None]
-        if left:
-            sys.exit(f"{len(left)} positions still lack a search (a worker's Stockfish failed?); run this again")
+    # With --look a pass takes several runs: the replies to pick are only known
+    # once every move has a score, and the positions after them once picked.
+    last = None
+    while batch := run.batch():
+        kind, depth, todo = batch
+        if last == (kind, len(todo), todo[0][0]):
+            sys.exit(f"{len(todo)} positions still lack a search (a worker's Stockfish failed?); run this again")
+        last = (kind, len(todo), todo[0][0])
+        if not book_batch(args, run, kind, depth, todo):
+            return
     run.write()
 
 

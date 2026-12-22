@@ -32,6 +32,22 @@ playable are searched and judged in turn. A position whose moves all go is taken
 out of the book (a lone weight-0 move would still be played), and the engine
 searches it. Nothing else in the book changes.
 
+With --look, a book move must also survive being played. A search from the
+position before a move can miss its refutation at any depth: after 1.e4 c5
+2.Nf3 d6 3.d4 cxd4 4.Nxd4 Nf6 5.Nc3 a6 6.Bg5 e6 7.f4 Qb6 8.Nb3 Nbd7 9.Qe2 Qc7
+10.O-O-O b5 11.a3 Be7 12.Kb1 Rb8 13.Qe1 O-O 14.Bd3 Bb7 15.Qh4 h6 16.Bxh6
+Stockfish gives 16...gxh6 0.00 even at depth 35, but 17.g4 is worth 80 cp to
+White, which a search of the position after it sees at depth 20. So for each
+move the engine may play in the positions the walk and --seed reach, every
+reply is scored in a shallow search (--reply-depth), and the position after each
+of the best --replies of them, and after each reply met in the --seed games, is
+searched to --depth. The worst of those is what the move is worth, and where the
+book has an answer to the reply, that answer's own worth counts, so a refutation
+is carried back up the line. A move is then removed if it is worth --drop
+centipawns less than its own search said and that leaves it at --drop-floor or
+less (the book ends before the line, and the engine thinks), or falls short of another playable move by the margins above.
+These searches are kept in --look-cache.
+
 Scores are kept in --cache (one JSON line a position, later lines adding to
 earlier ones), so the pass can be stopped and started again, and a later pass
 with a smaller --reach only searches the new positions. The result is written
@@ -117,20 +133,42 @@ def walk(entries, by_key, reach, min_weight):
     return sorted((p, fen) for p, fen, ours in best.values() if ours)[::-1]
 
 
-def seeded(paths, entries, by_key):
-    """Every book position along the games in these PGN files: [fen]."""
-    fens = []
+def games(paths):
+    """(start position, moves) of every game in these files: PGN, or a game or
+    loss report of shinkansen (.json, standard chess only)."""
     for path in paths:
         with open(path, errors="replace") as f:
+            if path.endswith(".json"):
+                g = json.load(f)
+                if g.get("variant", "standard") == "standard" and g.get("initial_fen", "startpos") == "startpos":
+                    yield chess.Board(), [chess.Move.from_uci(u) for u in g.get("moves") or []]
+                continue
             while (game := chess.pgn.read_game(f)) is not None:
-                board = game.board()
-                # Not only up to the first gap: a prep move or a search can step
-                # past a position the book lacks and land back in the book.
-                for m in game.mainline_moves():
-                    if book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])):
-                        fens.append(board.fen())
-                    board.push(m)
-    return list(dict.fromkeys(fens))
+                yield game.board(), list(game.mainline_moves())
+
+
+def seeded(paths, entries, by_key):
+    """The book positions along these games, [fen], and the moves played in or
+    straight after one, {epd: {uci}}."""
+    fens, played = [], defaultdict(set)
+    for board, moves in games(paths):
+        # Not only up to the first gap: a prep move or a search can step
+        # past a position the book lacks and land back in the book.
+        before = False
+        for m in moves:
+            here = bool(book_moves(board, entries, by_key.get(chess.polyglot.zobrist_hash(board), [])))
+            if here:
+                fens.append(board.fen())
+            if here or before:
+                played[epd(board.fen())].add(m.uci())
+            before = here
+            board.push(m)
+    return list(dict.fromkeys(fens)), played
+
+
+def epd(fen):
+    """A FEN without its move counters, the same however a position is reached."""
+    return " ".join(fen.split()[:4])
 
 
 def ply(board):
@@ -161,6 +199,15 @@ def add_args(ap):
                     help="judge only the positions the walk and --seed reach, not every position in --cache")
     ap.add_argument("--seed", nargs="*", default=[], metavar="PGN",
                     help="also judge every book position along these games, however rarely reached")
+    ap.add_argument("--look", action="store_true",
+                    help="also check each move by searching the positions after the best replies to it")
+    ap.add_argument("--replies", type=int, default=4, help="how many replies --look searches after a move")
+    ap.add_argument("--reply-depth", type=int, default=10, help="depth of the search that picks those replies")
+    ap.add_argument("--drop", type=int, default=30,
+                    help="--look removes a move worth this many centipawns less than its own search said ...")
+    ap.add_argument("--drop-floor", type=int, default=-45,
+                    help="... if that leaves it at this or less: a rosy score that comes down to a normal one is no refutation")
+    ap.add_argument("--look-cache", default=os.path.join(ROOT, "books/booklook-sf.jsonl"))
     ap.add_argument("--only", metavar="FILE",
                     help="judge only the positions whose FEN is a line of FILE (reached or not), and those --seed reaches")
 
@@ -205,6 +252,12 @@ def make_search(eng, depth, sink):
         if need_best:
             info = eng.analyse(board, chess.engine.Limit(depth=depth))
             rec["best"] = [info["pv"][0].uci(), cp(info)]
+        if not moves and need_best:  # only the position's score is asked for
+            rec["scores"] = {rec["best"][0]: rec["best"][1]}
+            d["scores"].update(rec["scores"])
+            d["best"] = rec["best"]
+            sink(rec)
+            return
         best = chess.Move.from_uci(rec.get("best", d["best"])[0])
         moves = moves + [best] * (best not in moves)
         infos = eng.analyse(board, chess.engine.Limit(depth=depth), multipv=len(moves), root_moves=moves)
@@ -238,12 +291,14 @@ class Pass:
         self.todo = walk(self.entries, self.by_key, args.reach, args.min_weight)
         # Every position along the seed games, including those the walk reaches
         # anyway, so that --only keeps them too.
-        seeds = set(seeded(args.seed, self.entries, self.by_key)) if args.seed else set()
+        seeds, self.played = seeded(args.seed, self.entries, self.by_key) if args.seed else ([], {})
+        seeds = set(seeds)
         if args.seed:
             have = {fen for _, fen in self.todo}
             extra = [(0.0, fen) for fen in sorted(seeds) if fen not in have]
             print(f"{len(extra)} more positions from the games in {len(args.seed)} PGN files", flush=True)
             self.todo = extra + self.todo
+        checked = {fen for _, fen in self.todo}
         # fen -> {"scores": {uci: centipawns for the side to move}, "best": [uci, cp]}, the
         # best move scored in the same search as the book moves (a lone search scores differently);
         # a cached line counts only at this depth or more, and later lines add to earlier ones.
@@ -269,26 +324,179 @@ class Pass:
             self.todo = [(p, fen) for p, fen in self.todo if fen in keep or fen in seeds] + \
                 [(0.0, fen) for fen in sorted(keep) if fen not in have and playable(self.moves(chess.Board(fen)), args.min_weight)]
             print(f"{len(self.todo)} positions kept by --only {args.only} and --seed", flush=True)
-        self.new = [(p, fen) for p, fen in self.todo if self.judge(fen, None) is None]
+        # --look: the positions whose moves it checks, by EPD; what the replies to a
+        # move scored in the shallow search; and the score of the positions after them.
+        self.checked = {epd(fen): fen for _, fen in self.todo if fen in checked} if args.look else {}
+        self.replies, self.after = {}, {}
+        self.by_epd = {epd(fen): fen for fen in self.done} if args.look else {}
+        if args.look and os.path.exists(args.look_cache):
+            for line in open(args.look_cache):
+                self.add_look(json.loads(line))
         print(f"{len(self.entries)} book entries; {len(self.todo)} positions reached at least {args.reach:g} "
-              f"of the time; {len(self.new)} need searching", flush=True)
+              f"of the time" + (f", {len(self.checked)} of them to look past" if args.look else ""), flush=True)
 
     def moves(self, board):
-        return book_moves(board, self.entries, self.by_key[chess.polyglot.zobrist_hash(board)])
+        return book_moves(board, self.entries, self.by_key.get(chess.polyglot.zobrist_hash(board), []))
 
-    def judge(self, fen, search):
-        board = chess.Board(fen)
-        return settle(board, self.moves(board), self.done[fen], self.params, search)
+    def add_look(self, r):
+        key = epd(r["fen"])
+        if r["look"] == "replies":
+            if r["depth"] >= self.args.reply_depth:
+                self.replies[key] = r["scores"]
+        elif r["depth"] >= self.args.depth:
+            self.after[key] = r["best"][1]
+
+    def judge(self, fen):
+        """[(entry index, move, score, best)] to remove from this position, or None
+        if searches are missing, which are then in self.want."""
+        if fen in self.judged:
+            return self.judged[fen]
+        self.busy.add(fen)  # a line that comes back here meanwhile takes the search's word
+        self.judged[fen] = gone = self.judge_now(fen)
+        self.busy.discard(fen)
+        return gone
+
+    def judge_now(self, fen):
+        board, d = chess.Board(fen), self.done[fen]
+        moves, gone = self.moves(board), []
+        while True:
+            left = [x for x in moves if all(x[0] != g[0] for g in gone)]
+            more = settle(board, left, d, self.params, None)
+            if more is None:
+                self.want["book"][fen] = left
+                return None
+            gone += more
+            left = [x for x in left if all(x[0] != g[0] for g in more)]
+            if epd(fen) not in self.checked:
+                break
+            play = playable(left, self.params["min_weight"])
+            worth = {i: self.worth(board, m, d["scores"][m.uci()]) for i, m, _ in play}
+            if None in worth.values():
+                self.partly[fen] = gone
+                return None
+            top = max(worth.values(), default=0)
+            margin = self.params["early_margin"] if ply(board) < self.params["early_plies"] else self.params["margin"]
+            out = [(i, m, worth[i], top) for i, m, _ in play
+                   if (worth[i] <= self.args.drop_floor and d["scores"][m.uci()] - worth[i] >= self.args.drop)
+                   or top - worth[i] >= margin
+                   or (worth[i] <= self.params["floor"] and top - worth[i] >= self.params["floor_gap"])]
+            if not out:
+                break
+            for i, m, _, _ in out:
+                self.found[(fen, m.uci())] = (d["scores"][m.uci()], self.worst.get((fen, m.uci())))
+            gone += out
+        return gone
+
+    def worth(self, board, move, score):
+        """What a move is worth once the replies to it are searched, None if
+        searches are missing. `score` is what the search before it said."""
+        fen = board.fen()
+        nb = board.copy(stack=False)
+        nb.push(move)
+        if nb.is_game_over():
+            return score
+        key = epd(nb.fen())
+        found = self.replies.get(key)
+        if found is None:
+            self.want["replies"][nb.fen()] = [(k, m, 1) for k, m in enumerate(nb.legal_moves)]
+            return None
+        replies = set(sorted(found, key=found.get, reverse=True)[:self.args.replies]) | self.played.get(key, set())
+        worst, missing = (score, None), False
+        for uci in sorted(replies):
+            m = chess.Move.from_uci(uci)
+            if m not in nb.legal_moves:
+                continue
+            san = nb.san(m)
+            nb.push(m)
+            value = self.value(nb)
+            nb.pop()
+            if value is None:
+                missing = True
+            elif value < worst[0]:
+                worst = (value, san)
+        if missing:
+            return None
+        self.worst[(fen, move.uci())] = worst[1]
+        return worst[0]
+
+    def value(self, board):
+        """The score of a position with the engine to move: its search's, or, where
+        --look has checked the book moves there, the best of those and of the
+        other moves scored. None if searches are missing."""
+        if board.is_game_over():
+            return -10000 if board.is_checkmate() else 0
+        key = epd(board.fen())
+        fen = self.checked.get(key)
+        if fen:
+            if fen in self.busy:
+                return self.done[fen]["best"][1] if self.done[fen]["best"] else 0
+            if self.judge(fen) is None:
+                return None
+            scores = dict(self.done[fen]["scores"])
+            for i, m, _ in self.moves(board):
+                if m.uci() in scores:
+                    w = self.worth(board, m, scores[m.uci()]) if (fen, m.uci()) in self.worst else None
+                    scores[m.uci()] = scores[m.uci()] if w is None else w
+            return max(scores.values())
+        if key in self.after:
+            return self.after[key]
+        known = self.done.get(self.by_epd.get(key))
+        if known and known["best"]:
+            return known["scores"].get(known["best"][0], known["best"][1])
+        self.want["after"][board.fen()] = []
+        return None
+
+    def batch(self):
+        """The searches the pass still lacks and can ask for now: (kind, depth,
+        [(fen, moves)]), or None when it can judge every position."""
+        self.review()
+        for kind in ("book", "replies", "after"):
+            if self.want[kind]:
+                depth = self.args.reply_depth if kind == "replies" else self.args.depth
+                # One search a position, however many ways the book reaches it.
+                todo = {epd(fen) if kind != "book" else fen: (fen, moves) for fen, moves in self.want[kind].items()}
+                print({"book": f"{len(todo)} positions need searching",
+                       "replies": f"{len(todo)} moves need their replies scored",
+                       "after": f"{len(todo)} positions after a reply need searching"}[kind], flush=True)
+                return kind, depth, list(todo.values())
+        return None
+
+    def review(self):
+        """Judge every position with what is known: [(probability, fen, removed or None)]."""
+        self.want = {"book": {}, "replies": {}, "after": {}}
+        self.judged, self.worst, self.found, self.partly, self.busy = {}, {}, {}, {}, set()
+        return [(p, fen, self.judge(fen)) for p, fen in self.todo]
+
+    def search_params(self, kind, depth):
+        """settle()'s parameters for a batch: outside the book's own positions,
+        nothing is to be removed, only scored."""
+        if kind == "book":
+            return self.params
+        return dict(self.params, depth=depth, margin=10**6, early_margin=10**6, floor=-10**6)
+
+    def absorb(self, kind, rec):
+        """Take in one search of a batch; the cache file and line to keep it as."""
+        if kind == "book":
+            add_record(self.done, rec, self.args.depth)
+            return self.args.cache, json.dumps(rec)
+        rec = dict(rec, look=kind)
+        self.add_look(rec)
+        return self.args.look_cache, json.dumps(rec)
 
     def write(self):
         removed = emptied = 0
-        for p, fen in self.todo:
-            gone = self.judge(fen, None)
+        for p, fen, gone in self.review():
+            if gone is None:  # without all of --look's searches, what the others say still holds
+                gone = self.partly.get(fen)
             if not gone:
                 continue
             board = chess.Board(fen)
             for i, m, s, top in gone:
-                print(f"remove {board.san(m):7} ({s:+} cp, best {top:+}, p {p:.4f}) in {fen}")
+                if not self.entries[i][2]:  # the same position, reached at another move number
+                    continue
+                before, reply = self.found.get((fen, m.uci()), (None, None))
+                why = f"{s:+} cp" + (f" after {reply}, {before:+} before it" if reply else "") + f", best {top:+}"
+                print(f"remove {board.san(m):7} ({why}, p {p:.4f}) in {fen}")
                 self.entries[i][2] = 0
                 removed += 1
             if not playable(self.moves(board), self.args.min_weight):
@@ -315,27 +523,31 @@ def main():
 
     run = Pass(args)
     if args.count:
+        run.batch()
         return
-    new = [] if args.no_search else run.new
-    if args.limit:
-        new = new[:args.limit]
-    if new:
-        eng = chess.engine.SimpleEngine.popen_uci(args.stockfish)
-        eng.configure({"Threads": args.threads, "Hash": args.hash})
-        cache = open(args.cache, "a")
+    eng, left = None, args.limit or float("inf")
+    while not args.no_search and left > 0 and (batch := run.batch()):
+        kind, depth, todo = batch
+        todo = todo[:int(min(left, len(todo)))]
+        left -= len(todo)
+        if eng is None:
+            eng = chess.engine.SimpleEngine.popen_uci(args.stockfish)
+            eng.configure({"Threads": args.threads, "Hash": args.hash})
 
         def sink(rec):
-            cache.write(json.dumps(rec) + "\n")
-            cache.flush()
+            path, line = run.absorb(kind, rec)
+            with open(path, "a") as f:
+                f.write(line + "\n")
 
-        search = make_search(eng, args.depth, sink)
+        search = make_search(eng, depth, sink)
         start = time.time()
-        for n, (p, fen) in enumerate(new, 1):
-            run.judge(fen, search)
-            if n % 25 == 0 or n == len(new):
+        for n, (fen, moves) in enumerate(todo, 1):
+            known = run.done[fen] if kind == "book" else {"scores": {}, "best": None}
+            settle(chess.Board(fen), moves, known, run.search_params(kind, depth), search)
+            if n % 25 == 0 or n == len(todo):
                 rate = (time.time() - start) / n
-                print(f"{n}/{len(new)} searched, {rate:.1f}s each, about {rate * (len(new) - n) / 60:.0f} min left", flush=True)
-        cache.close()
+                print(f"{n}/{len(todo)} searched, {rate:.1f}s each, about {rate * (len(todo) - n) / 60:.0f} min left", flush=True)
+    if eng:
         eng.quit()
     run.write()
 
