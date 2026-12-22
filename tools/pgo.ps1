@@ -100,12 +100,12 @@ try {
     # searched 2.4 times slower than in a plain build that way. So also train on
     # every other network file in the repository (Stockfish's .nnue included),
     # or on the files named in PGO_NETS (separated by spaces; empty for none).
-    # bt4sf-440.esprnet is the embedded network, already trained on above.
+    # bt4sf-850.esprnet is the embedded network, already trained on above.
     if ($null -ne $env:PGO_NETS) {
         $nets = @($env:PGO_NETS -split '\s+' | Where-Object { $_ })
     } else {
         $nets = @(@(Get-ChildItem -Name -Filter '*.nnue') + @(Get-ChildItem -Name -Filter '*.esprnet') |
-            Where-Object { $_ -ne 'bt4sf-440.esprnet' })
+            Where-Object { $_ -ne 'bt4sf-850.esprnet' })
     }
     function BenchNet($net, $depth) {
         "setoption name EvalFile value $net", "bench $depth", 'quit' | & $gen | Out-Null

@@ -41,3 +41,10 @@ r1b2bk1/pp3pp1/4rn1p/q2pN3/P1pP4/2P1P1BP/1QB2PP1/R3R1K1 b - - bm Ra6; am Rb6; id
 # was 4...Bg7 (weight 10000); 5.d5 gains space with tempo and Esper sat at -1.1 to
 # -2 from then on. Stockfish (8 threads, 8 s): cxd4 -0.34, d6 -1.09, Bg7 -1.37.
 r1bqkbnr/pp1ppp1p/2n3p1/2p5/3PP3/2N5/PPP1NPPP/R1BQKB1R b KQkq - bm cxd4; am Bg7; id "YhS6UzCf.7";
+#
+# VfjLSdSx (EsperEngine, 30+0, 2026-12-21, Esper 3.6.0 as Black vs PingYourKing):
+# opposite-side Najdorf from the prep book; 24...dxe4 lets in 25.Qh4 against the king and
+# Esper sat at -1.3 to mate from then on. Stockfish (8 threads, 2.5 s): Nc5 -0.70,
+# dxe4 -1.86. Esper (4 threads) flips between them: Nc5 at 0.65 s and 6 s, dxe4 at 1.5-3 s
+# (rating it -0.65 to -0.71), so it misjudges the attack rather than lacking time.
+1r3rk1/2qn1ppp/B3p3/3p2PP/3NPP2/b1P4R/3KN3/3RQ3 b - - bm Nc5; am dxe4; id "VfjLSdSx.47";

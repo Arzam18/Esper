@@ -5,7 +5,7 @@
 <h1 align="center">Esper</h1>
 
 Esper is a UCI chess engine written in Rust. It evaluates positions with its own
-NNUE network, `bt4sf-440.esprnet`, trained with the trainer in `trainer/`, and has a
+NNUE network, `bt4sf-850.esprnet`, trained with the trainer in `trainer/`, and has a
 Stockfish-style search with Lazy SMP, Syzygy tablebase support, and NEON, AVX2
 and AVX-512 code paths.
 
@@ -28,8 +28,8 @@ Chess960; FENs can give castling rights as `KQkq` or as rook files, Shredder-FEN
 
 | Command | Result |
 |---|---|
-| `cargo build --release` | Optimised build, network (`bt4sf-440.esprnet`) and opening book embedded; picks its SIMD path at run time |
-| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `bt4sf-440.esprnet` in the working directory or next to the binary |
+| `cargo build --release` | Optimised build, network (`bt4sf-850.esprnet`) and opening book embedded; picks its SIMD path at run time |
+| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `bt4sf-850.esprnet` in the working directory or next to the binary |
 | `cargo build --release --no-default-features --features embed` | Network embedded, opening book left out |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
@@ -140,7 +140,7 @@ nodes). Compare networks with
 
 ### A king-bucketed network, trained with bullet
 
-This is how `bt4sf-440.esprnet` is made. For data in the billions of positions,
+This is how `bt4sf-850.esprnet` is made. For data in the billions of positions,
 `trainer/` trains a larger network with
 [bullet](https://github.com/jw1912/bullet) on the GPU: Apple Metal on macOS, NVIDIA CUDA
 elsewhere (needs the CUDA toolkit; `trainer/Cargo.toml` says how to switch to
@@ -267,8 +267,8 @@ Three more things can be added to `arch=threats`, each with its own switch
 With all three, this is the recipe for the embedded network:
 
 ```bash
-trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=440 wdl=0.25 loss=sf
-trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-440 bt4sf-440.esprnet
+trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=850 wdl=0.25 loss=sf
+trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-850 bt4sf-850.esprnet
 ```
 
 `loss=sf` is Stockfish's loss (nnue-pytorch) with the constants of its threats
@@ -276,17 +276,21 @@ recipe, in place of the squared error: the output and the score each become a
 win share through a pair of offset sigmoids, the error is raised to the power
 2.43, and it counts 23% more where the network is above the target.
 
-`bt4sf-440.esprnet` was trained this way on 20 files of Stockfish's test80 data
-with the scores relabelled by Leela's BT4 network (June to November 2022, all of
-2023, January and February 2024; 291 GB), about 44 billion positions in one pass.
-Its SCALE (the u32 at byte 32 of the file) was then set from 400 to 355 by hand,
-and `reordernet` run on it. It beat `all600.esprnet` (the same recipe with the
-squared error, on 22 months of test80 with the original scores, SCALE 240) by
-13.6 +/- 8.5 Elo at 8+0.08. In 40-superbatch tests the loss was worth 6.2 +/-
+`bt4sf-850.esprnet` was trained this way on 37 files of the Leela data in
+Stockfish's recipe with the scores relabelled by Leela's BT4 network (572 GB): 20
+files of test80 (June to November 2022, all of 2023, January and February 2024),
+7 of test60, test77, test78 and test79, 5 of leela96 and 5 of the T60T70 mix,
+blended with `tools/interleave_binpacks.py`; about 85 billion positions in one
+pass. Its SCALE (the u32 at byte 32 of the file) was then set from 400 to 350 by
+hand, and `reordernet` run on it. It beat `bt4sf-440.esprnet` (440 superbatches
+on the 20 test80 files alone, SCALE 355) by 11.2 +/- 7.5 Elo at 8+0.08, which
+had beaten `all600.esprnet` (the same recipe with the squared error, on 22
+months of test80 with the original scores, SCALE 240) by 13.6 +/- 8.5. In
+40-superbatch tests the loss was worth 6.2 +/-
 5.4 Elo on the original scores, and the relabelled scores 8.9 +/- 6.4 more with
 this loss but nothing with the squared error.
 
-`wdl25-400.esprnet`, the embedded network before it, had 400 superbatches of the
+`wdl25-400.esprnet`, an earlier embedded network, had 400 superbatches of the
 2023 months only. `wdl=0.25` trains on a quarter game result and three quarters search
 score; with the default `wdl=0.75` it was 184 Elo weaker after 40 superbatches,
 and the full run beat `next.esprnet` (the same recipe with `wdl=0.75`) by 8 Elo
@@ -312,7 +316,7 @@ cargo build --release --target wasm32-unknown-unknown --no-default-features
 writes `target/wasm32-unknown-unknown/release/esper.wasm` (about 560 KB), the
 whole engine as a WebAssembly module with no network inside it: the page hands
 it one. That is what a small network of your own is for (a few hundred
-kilobytes); the 92 MB `bt4sf-440.esprnet` loads too, but is slow here, since the
+kilobytes); the 92 MB `bt4sf-850.esprnet` loads too, but is slow here, since the
 module has none of the hand-written SIMD.
 
 `web/` has what a page needs. `esper.mjs` wraps the module for JavaScript (a
@@ -370,7 +374,7 @@ esper -t 4 bench
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
 | `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
-| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`bt4sf-440.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-f12a5c2e781c.nnue`, but Esper no longer uses one |
+| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`bt4sf-850.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-f12a5c2e781c.nnue`, but Esper no longer uses one |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -433,7 +437,7 @@ histories. Perft matches the published counts for the standard test positions.
 
 ### Evaluation
 
-The network, `bt4sf-440.esprnet` (92 MB), is Esper's own, trained with bullet as
+The network, `bt4sf-850.esprnet` (92 MB), is Esper's own, trained with bullet as
 described under "Training your own network" above and evaluated by
 `src/bucketed.rs`. Each side's 1024-wide first layer (int16) is fed by three
 sets of inputs:
@@ -728,7 +732,7 @@ distance. `info` lines include `tbhits`.
 | `src/threats.rs` | Numbering of the threat inputs |
 | `src/small.rs` | The small trainable network: loading and inference |
 | `trainer/` | The bullet trainer for the embedded network's format |
-| `bt4sf-440.esprnet` | The embedded network (Git LFS) |
+| `bt4sf-850.esprnet` | The embedded network (Git LFS) |
 | `wdl25-400.esprnet` | The previous embedded network (Git LFS) |
 | `next.esprnet` | The embedded network before that, trained with `wdl=0.75` (Git LFS) |
 | `src/datagen.rs` | Training data generation from self-play or PGN files |
@@ -805,10 +809,10 @@ openings are `tools/openings.txt` unless `--openings` names another file.
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
 Each kind of network has its own profile of values: `BUCKETED` holds the values
-for king-bucketed networks such as `bt4sf-440.esprnet` where they differ from the
+for king-bucketed networks such as `bt4sf-850.esprnet` where they differ from the
 defaults in `params!`. The defaults were tuned when Esper used Stockfish's
 network. `BUCKETED` so far only raises `T_CapSeeMult` to 240, so that captures
-losing more material are still searched; otherwise `bt4sf-440.esprnet` searches
+losing more material are still searched; otherwise `bt4sf-850.esprnet` searches
 with the defaults. Tuning with the embedded network starts from its profile, and the results
 go into `BUCKETED`.
 Both scripts need python-chess and are adapted from the devilfish project.
