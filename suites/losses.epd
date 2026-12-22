@@ -48,3 +48,11 @@ r1bqkbnr/pp1ppp1p/2n3p1/2p5/3PP3/2N5/PPP1NPPP/R1BQKB1R b KQkq - bm cxd4; am Bg7;
 # dxe4 -1.86. Esper (4 threads) flips between them: Nc5 at 0.65 s and 6 s, dxe4 at 1.5-3 s
 # (rating it -0.65 to -0.71), so it misjudges the attack rather than lacking time.
 1r3rk1/2qn1ppp/B3p3/3p2PP/3NPP2/b1P4R/3KN3/3RQ3 b - - bm Nc5; am dxe4; id "VfjLSdSx.47";
+#
+# e9eDr0WY (esperimental, 1+0, 2026-12-22, Esper 4.0.0 as Black vs Aloktrix): 23...Qe7
+# lets in 24.Qh5 f6 25.Nd7, winning the exchange for a hard ending; 23...f6 first stops
+# it. Esper expected 24.Qc2 and moved after 1.7M nodes. Stockfish past each move (2 threads,
+# 40 s): f6 -0.15, Qe7 Qh5 -0.56 (White won 3 of 8 quick playouts, 1 of 8 after f6).
+# Esper (4 threads, a new process each time) picks f6 1/10 at 3M nodes, 1/10 at 6M,
+# 1/8 at 12M and 6/6 at 40M (about 18 s at the bot's speed), so more time is no fix.
+r2q1rk1/pb3p1p/1p1b4/1B1pNp2/P2P1P2/8/4Q1PP/R4RK1 b - - bm f6; am Qe7; id "e9eDr0WY.45";
