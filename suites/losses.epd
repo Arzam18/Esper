@@ -55,3 +55,11 @@ r1bqkbnr/pp1ppp1p/2n3p1/2p5/3PP3/2N5/PPP1NPPP/R1BQKB1R b KQkq - bm cxd4; am Bg7;
 # Esper (4 threads, a new process each time) picks f6 1/10 at 3M nodes, 1/10 at 6M,
 # 1/8 at 12M and 6/6 at 40M (about 18 s at the bot's speed), so more time is no fix.
 r2q1rk1/pb3p1p/1p1b4/1B1pNp2/P2P1P2/8/4Q1PP/R4RK1 b - - bm f6; am Qe7; id "e9eDr0WY.45";
+
+# k3My6BU6 (devilfishzero, Black vs BorkaTower, 3+0): 38...Qxb5 takes a pawn and leaves the
+# knight on f4 to 39.gxf4 exf4 40.Kg2, where the attack is not enough. Esper scored it -0.23
+# and expected 39.Qe1. Stockfish (2 threads, 55 s): Nh5 -0.38, Bxc4 -0.42, Qxb5 -1.12 (searched
+# after 40.Kg2; from the position itself 20 s shows only -0.27).
+# Esper (4 threads, a new process each time) picks Qxb5 8/8 at 2.6M nodes, 4/5 at 10M (Bxc4
+# once) and 2/2 at 40M, so more time is no fix.
+6r1/3q1p1k/1p1pb1rp/pPp1p3/2N1PnpP/1PPP2P1/3R1P1K/1Q3B1R b - - bm Nh5 Bxc4; am Qxb5; id "k3My6BU6.75";
