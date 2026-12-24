@@ -396,6 +396,25 @@ fn lmr_divisor(depth: i32) -> i32 {
     tune::T_LmrHistDiv.get() + tune::T_LmrHistDivCurve.get() * (d - 9) * (d - 8)
 }
 
+/// Precompute magic reciprocals `ceil(2^32 / lmr_divisor(d))` for `d = 0..=16`
+/// so the inner quiet-pruning loop uses a multiply-shift instead of `sdiv`.
+fn build_lmr_recips() -> [i64; 17] {
+    std::array::from_fn(|d| {
+        let div = lmr_divisor(d as i32).max(1) as i64;
+        ((1i64 << 32) + div - 1) / div
+    })
+}
+
+/// Exact signed truncating division `a / d` using `recip = ceil(2^32 / d)`.
+/// Exact for all `|a| < 2^20` and `d >= 1`.
+#[inline(always)]
+fn fast_div_signed(a: i32, recip: i64) -> i32 {
+    let s = a >> 31;
+    let abs = ((a ^ s) - s) as i64;
+    let q = ((abs * recip) >> 32) as i32;
+    (q ^ s) - s
+}
+
 /// `ESPER_DEBUG_TIME` set in the environment: print each move's time decisions to stderr.
 fn debug_time() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -488,6 +507,10 @@ pub struct Searcher {
     iter_unstable: bool,
     root_nodes: Box<[u64; 4096]>,
     nmp_min_ply: usize,
+    /// Precomputed reciprocals for `lmr_divisor(0..=16)`.
+    lmr_recip: [i64; 17],
+    /// Bitmask for `check_time` cadence (`2047` normally, tighter for small `go nodes N`).
+    check_mask: u64,
     // limits / time management (used by the main thread)
     pub limits: Limits,
     pub multipv: usize,
@@ -1019,10 +1042,10 @@ struct Picker {
     tried: [Move; 3],
 }
 
-/// Sort descending all entries with a value of at least `limit` to the front;
-/// the order of the remaining ones is unspecified.
-#[inline(always)]
-fn partial_insertion_sort(list: &mut [Ext], limit: i32) {
+/// Scalar fallback for `partial_insertion_sort`: sorts descending all entries
+/// with `v >= limit` (plus `list[0]`) to the front, preserving tie order.
+#[inline]
+fn partial_insertion_sort_scalar(list: &mut [Ext], limit: i32) {
     let len = list.len();
     let mut sorted_end = 0;
     // SAFETY: `p < len` and `0 <= q <= sorted_end <= p < len`.
@@ -1041,6 +1064,169 @@ fn partial_insertion_sort(list: &mut [Ext], limit: i32) {
             }
         }
     }
+}
+
+/// NEON branchless rank-based sorter (tiers of 8, 16, 32 moves) matching
+/// `partial_insertion_sort_scalar` tie-for-tie.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rank_sort_neon<const N: usize>(scores: &[i32; 32], cand: &[std::mem::MaybeUninit<Ext>; 32], k: usize, out: &mut [Ext]) {
+    use std::arch::aarch64::*;
+    const LT_MASK: [[u32; 4]; 4] = [
+        [0, 0, 0, 0],
+        [u32::MAX, 0, 0, 0],
+        [u32::MAX, u32::MAX, 0, 0],
+        [u32::MAX, u32::MAX, u32::MAX, 0],
+    ];
+    let lt = [
+        vld1q_u32(LT_MASK[0].as_ptr()),
+        vld1q_u32(LT_MASK[1].as_ptr()),
+        vld1q_u32(LT_MASK[2].as_ptr()),
+        vld1q_u32(LT_MASK[3].as_ptr()),
+    ];
+    let chunks = N / 4;
+    let mut v = [vdupq_n_s32(i32::MIN); 8];
+    for c in 0..chunks {
+        v[c] = vld1q_s32(scores.as_ptr().add(4 * c));
+    }
+    for i in 0..k {
+        let g = i >> 2;
+        let lane = i & 3;
+        let vi = vdupq_n_s32(*scores.get_unchecked(i));
+        let mut acc = vdupq_n_s32(0);
+        for c in 0..chunks {
+            let m = if c < g {
+                vcgeq_s32(v[c], vi)
+            } else if c == g {
+                vorrq_u32(vcgtq_s32(v[c], vi), vandq_u32(vceqq_s32(v[c], vi), lt[lane]))
+            } else {
+                vcgtq_s32(v[c], vi)
+            };
+            acc = vsubq_s32(acc, vreinterpretq_s32_u32(m));
+        }
+        let rank = vaddvq_s32(acc) as usize;
+        *out.get_unchecked_mut(rank) = cand.get_unchecked(i).assume_init();
+    }
+}
+
+/// AVX2 branchless rank-based sorter (tiers of 8, 16, 32 moves) using
+/// `movemask + popcnt`, matching `partial_insertion_sort_scalar` tie-for-tie.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rank_sort_avx2<const N: usize>(scores: &[i32; 32], cand: &[std::mem::MaybeUninit<Ext>; 32], k: usize, out: &mut [Ext]) {
+    use std::arch::x86_64::*;
+    let chunks = N / 8;
+    let mut v = [_mm256_set1_epi32(i32::MIN); 4];
+    for c in 0..chunks {
+        v[c] = _mm256_loadu_si256(scores.as_ptr().add(8 * c) as *const _);
+    }
+    for i in 0..k {
+        let g = i >> 3;
+        let lane = i & 7;
+        let vi = _mm256_set1_epi32(*scores.get_unchecked(i));
+        let mut rank = 0usize;
+        for c in 0..chunks {
+            let gt = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v[c], vi))) as u32;
+            let bits = if c < g {
+                let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v[c], vi))) as u32;
+                gt | eq
+            } else if c == g {
+                let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v[c], vi))) as u32;
+                gt | (eq & ((1u32 << lane) - 1))
+            } else {
+                gt
+            };
+            rank += bits.count_ones() as usize;
+        }
+        *out.get_unchecked_mut(rank) = cand.get_unchecked(i).assume_init();
+    }
+}
+
+/// Sort descending all entries with a value of at least `limit` (plus `list[0]`)
+/// to the front; the order of the remaining ones is unspecified. Uses a
+/// branchless SIMD rank-based sorter on NEON and AVX2 for up to 32 qualifying
+/// moves (Stockfish 88fe5ab / 3ce968f).
+#[inline(always)]
+fn partial_insertion_sort(list: &mut [Ext], limit: i32) {
+    let len = list.len();
+    if len <= 1 {
+        return;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let use_simd = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                crate::simd::level() >= crate::simd::Level::Neon
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::simd::level() >= crate::simd::Level::Avx2
+            }
+        };
+        if use_simd {
+            let mut cand = [std::mem::MaybeUninit::<Ext>::uninit(); 32];
+            let mut scores = [i32::MIN; 32];
+            let mut rest = [std::mem::MaybeUninit::<Ext>::uninit(); MAX_MOVES];
+            // SAFETY: `len <= MAX_MOVES` and `k <= 32`.
+            unsafe {
+                let first = *list.get_unchecked(0);
+                cand[0].write(first);
+                scores[0] = first.v;
+                let mut k = 1usize;
+                let mut r = 0usize;
+                for p in 1..len {
+                    let e = *list.get_unchecked(p);
+                    if e.v >= limit {
+                        if k == 32 {
+                            return partial_insertion_sort_scalar(list, limit);
+                        }
+                        cand.get_unchecked_mut(k).write(e);
+                        *scores.get_unchecked_mut(k) = e.v;
+                        k += 1;
+                    } else {
+                        rest.get_unchecked_mut(r).write(e);
+                        r += 1;
+                    }
+                }
+                if k == 1 {
+                    return;
+                }
+                if k == 2 {
+                    let (a, b) = (cand[0].assume_init(), cand[1].assume_init());
+                    if b.v > a.v {
+                        *list.get_unchecked_mut(0) = b;
+                        *list.get_unchecked_mut(1) = a;
+                    } else {
+                        *list.get_unchecked_mut(0) = a;
+                        *list.get_unchecked_mut(1) = b;
+                    }
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    if k <= 8 {
+                        rank_sort_neon::<8>(&scores, &cand, k, list);
+                    } else if k <= 16 {
+                        rank_sort_neon::<16>(&scores, &cand, k, list);
+                    } else {
+                        rank_sort_neon::<32>(&scores, &cand, k, list);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if k <= 8 {
+                        rank_sort_avx2::<8>(&scores, &cand, k, list);
+                    } else if k <= 16 {
+                        rank_sort_avx2::<16>(&scores, &cand, k, list);
+                    } else {
+                        rank_sort_avx2::<32>(&scores, &cand, k, list);
+                    }
+                }
+                if r > 0 {
+                    std::ptr::copy_nonoverlapping(rest.as_ptr() as *const Ext, list.as_mut_ptr().add(k), r);
+                }
+            }
+            return;
+        }
+    }
+    partial_insertion_sort_scalar(list, limit);
 }
 
 impl Picker {
@@ -1528,6 +1714,8 @@ impl Searcher {
             iter_unstable: false,
             root_nodes: vec![0u64; 4096].into_boxed_slice().try_into().unwrap(),
             nmp_min_ply: 0,
+            lmr_recip: build_lmr_recips(),
+            check_mask: 2047,
             limits: Limits::default(),
             multipv: 1,
             start: Instant::now(),
@@ -1597,6 +1785,14 @@ impl Searcher {
         self.stopped = false;
         self.completed_depth = 0;
         self.nmp_min_ply = 0;
+        self.lmr_recip = build_lmr_recips();
+        self.check_mask = match limits.nodes {
+            Some(n) => {
+                let per_t = n / (4 * self.threads.max(1) as u64);
+                per_t.min(2048).next_power_of_two().saturating_sub(1).min(2047)
+            }
+            None => 2047,
+        };
         self.best_move = Move::NONE;
         self.ponder_move = Move::NONE;
         self.best_score = 0;
@@ -2337,7 +2533,7 @@ impl Searcher {
     fn qsearch<const PV: bool>(&mut self, ply: usize, mut alpha: i32, beta: i32) -> i32 {
         let pv_node = PV;
         self.pv_len[ply] = 0;
-        if self.nodes & 2047 == 0 {
+        if self.nodes & self.check_mask == 0 {
             if self.telem {
                 self.publish_activity(ply, true);
             }
@@ -2530,7 +2726,7 @@ impl Searcher {
         // Only a PV search starts at the root.
         let root = PV && ply == 0;
         self.pv_len[ply] = 0;
-        if self.nodes & 2047 == 0 {
+        if self.nodes & self.check_mask == 0 {
             if self.telem {
                 self.publish_activity(ply, false);
             }
@@ -3106,7 +3302,7 @@ impl Searcher {
                         continue;
                     }
                     history += tune::T_PruneHistMain.get() * self.butterfly[pos.stm][m.from_to()] as i32 / 32;
-                    lmr_depth += history / lmr_divisor(depth);
+                    lmr_depth += fast_div_signed(history, self.lmr_recip[depth.min(16) as usize]);
                     // Futility pruning: parent node
                     let fut = static_eval
                         + tune::T_FutMult.get() * lmr_depth
@@ -4087,6 +4283,10 @@ pub struct ThreadPool {
     helpers: Vec<WorkerHandle>,
     threads: usize,
     main_local_threads: usize,
+    /// True once at least one search has run since the last history clear.
+    hist_dirty: bool,
+    /// True once at least one search has run since the last TT clear.
+    tt_dirty: bool,
 }
 
 impl ThreadPool {
@@ -4188,7 +4388,7 @@ impl ThreadPool {
                 .expect("failed to spawn search worker thread");
             helpers.push(WorkerHandle { state, done_flag, join: Some(join) });
         }
-        ThreadPool { main, helpers, threads, main_local_threads }
+        ThreadPool { main, helpers, threads, main_local_threads, hist_dirty: false, tt_dirty: false }
     }
 
     fn dispatch(&self, mut make_job: impl FnMut(usize) -> WorkerJob) {
@@ -4226,17 +4426,25 @@ impl ThreadPool {
     }
 
     pub fn clear(&mut self) {
+        if !self.hist_dirty {
+            return;
+        }
         self.dispatch(|_| WorkerJob::Clear);
         self.main.clear_slice(0, if SHARED_HISTORY { self.main_local_threads } else { 1 });
         let _ = self.wait_helpers();
+        self.hist_dirty = false;
     }
 
-    pub fn clear_tt(&self, tt: &Arc<TT>) {
+    pub fn clear_tt(&mut self, tt: &Arc<TT>) {
+        if !self.tt_dirty {
+            return;
+        }
         self.dispatch(|_| WorkerJob::ClearTT(tt.clone()));
         let len = tt.len();
         tt.clear_range(0, len / self.threads);
         let _ = self.wait_helpers();
         tt.reset_gen();
+        self.tt_dirty = false;
     }
 
     /// Run a search on all threads; returns (best move, ponder move, total nodes).
@@ -4252,6 +4460,8 @@ impl ThreadPool {
         show_wdl: bool,
         shared: &Arc<Shared>,
     ) -> (Move, Move, u64) {
+        self.hist_dirty = true;
+        self.tt_dirty = true;
         for n in shared.nodes[..self.threads]
             .iter()
             .chain(&shared.tb_hits[..self.threads])
@@ -4399,5 +4609,87 @@ mod tests {
         // One thread seeing a losing mate must not flatten min_score for normal threads.
         let r = vec![tr(20, 50, 1, 4), tr(20, -MATE + 10, 2, 4), tr(21, -100, 3, 4)];
         assert_eq!(best_thread(&r), 0);
+    }
+
+    #[test]
+    fn fast_div_signed_matches_lmr_divisor() {
+        let recips = build_lmr_recips();
+        for d in 0..=16 {
+            let div = lmr_divisor(d);
+            let recip = recips[d as usize];
+            for a in (-200_000..=200_000).step_by(7) {
+                assert_eq!(
+                    fast_div_signed(a, recip),
+                    a / div,
+                    "mismatch for a={a}, d={d}, div={div}"
+                );
+            }
+            // Boundary values around multiples of div.
+            for k in -20..=20 {
+                for delta in -2..=2 {
+                    let a = k * div + delta;
+                    assert_eq!(fast_div_signed(a, recip), a / div);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_insertion_sort_matches_scalar() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for case in 0..1000 {
+            let len = (next() % 45) as usize;
+            let limit = match case % 5 {
+                0 => i32::MIN,
+                1 => 0,
+                2 => -5000,
+                3 => 5000,
+                _ => ((next() % 20001) as i32) - 10000,
+            };
+            let mut a = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = match next() % 12 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => limit,
+                    3 => limit.saturating_sub(1),
+                    4 => limit.saturating_add(1),
+                    5..=7 => ((next() % 7) as i32) - 3, // frequent ties
+                    _ => ((next() % 40001) as i32) - 20000,
+                };
+                a.push(Ext { m: Move((i as u16) + 1), _pad: 0, v });
+            }
+            let mut b = a.clone();
+            partial_insertion_sort(&mut a, limit);
+            partial_insertion_sort_scalar(&mut b, limit);
+
+            // Check the sorted prefix matches identically (moves + scores + tie order).
+            let mut prefix_len = 0usize;
+            if !b.is_empty() {
+                prefix_len = 1 + b[1..].iter().filter(|m| m.v >= limit).count();
+                // Scalar partial_insertion_sort puts all qualifying moves (and b[0])
+                // in b[0..prefix_len], sorted descending with stable tie-breaking.
+            }
+            for i in 0..prefix_len {
+                assert_eq!(
+                    (a[i].m.0, a[i].v),
+                    (b[i].m.0, b[i].v),
+                    "case={case} len={len} limit={limit} idx={i}"
+                );
+            }
+            // Verify multiset preservation over the whole slice.
+            let mut am: Vec<u16> = a.iter().map(|s| s.m.0).collect();
+            let mut bm: Vec<u16> = b.iter().map(|s| s.m.0).collect();
+            am.sort_unstable();
+            bm.sort_unstable();
+            assert_eq!(am, bm, "case={case} multiset mismatch");
+        }
     }
 }

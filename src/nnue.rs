@@ -994,9 +994,9 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
         let from = pop_lsb(&mut sliders);
         let spc = tb.piece(from);
         let ray = if (diag_sliders >> from) & 1 != 0 { diag } else { ortho };
-        let mut beyond = ray & line(from, sq) & !between(from, sq) & !bit(from) & tb.targets(piece_type(spc));
-        while beyond != 0 {
-            let to = pop_lsb(&mut beyond);
+        let beyond = ray & line(from, sq) & !between(from, sq) & !bit(from) & tb.targets(piece_type(spc));
+        if beyond != 0 {
+            let to = lsb(beyond);
             without.push(threat_code(from, to, spc, tb.piece(to)));
         }
     }

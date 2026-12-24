@@ -712,16 +712,38 @@ fn apply_threats(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
 
 fn apply_threats_scalar(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
     let hl = acc.len();
-    for &r in adds {
-        let r = r as usize;
-        for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
-            *a += x as i16;
+    const TILE: usize = 32;
+    let mut off = 0;
+    for dst in acc.chunks_exact_mut(TILE) {
+        let mut buf = [0i16; TILE];
+        buf.copy_from_slice(dst);
+        for &r in adds {
+            let src = &w[r as usize * hl + off..r as usize * hl + off + TILE];
+            for k in 0..TILE {
+                buf[k] = buf[k].wrapping_add(src[k] as i16);
+            }
         }
+        for &r in subs {
+            let src = &w[r as usize * hl + off..r as usize * hl + off + TILE];
+            for k in 0..TILE {
+                buf[k] = buf[k].wrapping_sub(src[k] as i16);
+            }
+        }
+        dst.copy_from_slice(&buf);
+        off += TILE;
     }
-    for &r in subs {
-        let r = r as usize;
-        for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
-            *a -= x as i16;
+    if off < hl {
+        for &r in adds {
+            let r = r as usize;
+            for (a, &x) in acc[off..].iter_mut().zip(&w[r * hl + off..(r + 1) * hl]) {
+                *a = a.wrapping_add(x as i16);
+            }
+        }
+        for &r in subs {
+            let r = r as usize;
+            for (a, &x) in acc[off..].iter_mut().zip(&w[r * hl + off..(r + 1) * hl]) {
+                *a = a.wrapping_sub(x as i16);
+            }
         }
     }
 }
@@ -794,11 +816,20 @@ fn activate_scalar(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u
             x[h * half + k] = (((a as i32).clamp(0, q0) * (b as i32).clamp(0, q0)) >> PRODUCT_SHIFT) as u8;
         }
     }
+    // 64-bit SWAR nonzero-group scan: skip 8 bytes (2 groups) at a time when zero.
     let mut n = 0;
-    for (g, q) in x[..us.len()].chunks_exact(4).enumerate() {
-        if q != [0; 4] {
-            nnz[n] = g as u16;
-            n += 1;
+    for (g2, chunk) in x[..us.len()].chunks_exact(8).enumerate() {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        if v != 0 {
+            let base = (g2 * 2) as u16;
+            if (v as u32) != 0 {
+                nnz[n] = base;
+                n += 1;
+            }
+            if (v >> 32) != 0 {
+                nnz[n] = base + 1;
+                n += 1;
+            }
         }
     }
     n
