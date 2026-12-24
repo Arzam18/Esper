@@ -330,7 +330,10 @@ files of test80 (June to November 2022, all of 2023, January and February 2024),
 7 of test60, test77, test78 and test79, 5 of leela96 and 5 of the T60T70 mix,
 blended with `tools/interleave_binpacks.py`; about 85 billion positions in one
 pass. Its SCALE (the u32 at byte 32 of the file) was then set from 400 to 350 by
-hand, and `reordernet` run on it. It beat `bt4sf-440.esprnet` (440 superbatches
+hand, and `reordernet` run on it; then to 305 when the search began giving a
+bucketed network's output Stockfish's material scaling (`SF_SCALE_BUCKETED`),
+which keeps the evaluation the same size on average and was worth 7.5 +/- 5.7
+Elo at 8+0.08. At SCALE 350 it had beaten `bt4sf-440.esprnet` (440 superbatches
 on the 20 test80 files alone, SCALE 355) by 11.2 +/- 7.5 Elo at 8+0.08, which
 had beaten `all600.esprnet` (the same recipe with the squared error, on 22
 months of test80 with the original scores, SCALE 240) by 13.6 +/- 8.5. In
