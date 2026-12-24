@@ -27,7 +27,6 @@ r4r1k/2q1n2p/3p4/p2bpPRQ/p1p5/2PnB2P/1PBN1P1K/R7 b - - bm Ng8; am Qd7; id "HURC5
 # (3 s, 8 threads): 21...Ra6 -0.57/Rb6 -0.70; 25...Re8 -0.78/Ne8 -0.97;
 # 26...Nf6 -1.08/Nc7 -1.29; 28...Rb3 -1.57/f6 -1.76.
 r1b2bk1/pp3pp1/4rn1p/q2pN3/P1pP4/2P1P1BP/1QB2PP1/R3R1K1 b - - bm Ra6; am Rb6; id "ke4oKOYJ.41";
-2r3k1/pp3pp1/1r1bbn1p/q2pN3/P1pP4/2P1PPBP/2BQR1P1/R5K1 b - - bm Re8; am Ne8; id "ke4oKOYJ.49";
 2r1n1k1/pp3pp1/1r1bb2p/q2pN3/P1pP3B/2P1PP1P/2BQR1P1/R5K1 b - - bm Nf6; am Nc7; id "ke4oKOYJ.51";
 5rk1/ppn2pp1/1r1bb2p/q2pN3/P1pP3B/2P1PP1P/2B1R1P1/4QRK1 b - - bm Rb3; am f6; id "ke4oKOYJ.55";
 #

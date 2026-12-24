@@ -78,6 +78,10 @@ const PEEK_PREFETCH: bool = true;
 const SF_NMP: bool = true;
 // Further Stockfish-derived techniques.
 const SF_EVAL_SCALE: bool = true;
+/// Order the root's moves with the ordinary move picker on every visit, as
+/// Stockfish does, so history learned in the subtree moves a root move up.
+/// Off: the root walks its stored list, ordered only by past scores.
+const SF_ROOT_PICKER: bool = true;
 const SF_CORRECTION: bool = true;
 const SF_TT_CUTOFF: bool = true;
 const SF_SMALL_PROBCUT: bool = true;
@@ -2504,13 +2508,14 @@ impl Searcher {
         unsafe { &mut *ssp }.stat_score = 0;
         unsafe { &mut *ssp }.move_count = 0;
         unsafe { &mut *ssp.wrapping_add(1) }.prior_nmp_fail_high = 0;
-        unsafe { &mut *ssp }.follow_pv = if PV {
-            root || (unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
+        // Worked out for every kind of node, as Stockfish does: a singular search
+        // runs as a non-PV node on this same stack entry and must leave the flag
+        // as the PV node set it.
+        unsafe { &mut *ssp }.follow_pv = root
+            || (ply > 0
+                && unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
                 && ply - 1 < self.best_pv.len()
-                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1])
-        } else {
-            false
-        };
+                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1]);
 
         let excluded = unsafe { &mut *ssp }.excluded;
         // Esper's old check extension; Stockfish has none.
@@ -2889,7 +2894,7 @@ impl Searcher {
             }
         }
 
-        let mut picker = if root && !self.root_stats.is_empty() {
+        let mut picker = if root && !self.root_stats.is_empty() && !SF_ROOT_PICKER {
             Picker::new_root(tt_move)
         } else {
             Picker::new(tt_move, false, depth)
@@ -2926,7 +2931,7 @@ impl Searcher {
             {
                 continue;
             }
-            if (!root || m == tt_move) && !pos.is_legal(m) {
+            if (!root || SF_ROOT_PICKER || m == tt_move) && !pos.is_legal(m) {
                 continue;
             }
             move_count += 1;

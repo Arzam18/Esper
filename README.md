@@ -174,8 +174,11 @@ bullet-utils shuffle --input data.bin --output shuffled.bin --mem-used-mb 16000
 trainer/target/release/esper-trainer train data=shuffled.bin out=checkpoints superbatches=200
 ```
 
-A superbatch is 100 million positions (`batches=6104` of 16384). The learning
-rate falls along a cosine to `lr * 0.3^5` by the last superbatch. A checkpoint
+A superbatch is 100 million positions (`batches=6104` of `batch=16384`). The learning
+rate starts at `lr=0.001` and falls along a cosine to `lr-end=`, `lr * 0.3^5` if
+not given, by the last superbatch ("Batch size, learning rate and stages" below
+has the other choices). `hidden=1024` is the width of the first layer, a multiple
+of 64; `pack` and `eval` need the same value. A checkpoint
 is saved every `save=10` superbatches, and `resume=checkpoints/esper-100
 start=101` carries on from one. An M1 Max trains about 240,000 positions a
 second, so a superbatch takes about 7 minutes and 200 of them about a day.
@@ -275,6 +278,51 @@ trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1
 recipe, in place of the squared error: the output and the score each become a
 win share through a pair of offset sigmoids, the error is raised to the power
 2.43, and it counts 23% more where the network is above the target.
+
+`filter=sf` (with `binpack=`) trains on Stockfish's choice of positions on top
+of Esper's own (`keep_sf` in `trainer/src/main.rs`, after nnue-pytorch's data
+loader with the settings of Stockfish's threats recipe). Of the positions the
+usual filter keeps it drops zero scores that stand in for a missing one, plies
+up to 18, positions whose game result the score makes unlikely, 70% of those
+scored 1000 or more, most positions before ply 32, and then thins by piece
+count towards a set distribution, measured once on the first 20 million
+positions of the data. It keeps a fraction of the positions, so a run of the
+same length goes through the data several times. `filter=esper` is the default.
+
+#### Batch size, learning rate and stages
+
+These are for trying Stockfish's way of training; with none of them a run is
+as described above.
+
+- `batch=N`: positions in a batch (default 16384). Without `batches=`, a
+  superbatch stays about 100 million positions: `batch=131072` (Stockfish's)
+  means `batches=763`. Resume a run with the `batch=` it was started with.
+  The learning rate is not changed to suit: set `lr=`. With the embedded
+  network's recipe a batch of 131072 took about 8 GB of GPU memory in a short
+  test, and bullet queues up to 32 prepared batches in main memory, which
+  grow with the batch (an estimated 8 GB in all at that size).
+- `lr=` and `lr-end=`: the learning rate at its highest and at the last
+  superbatch (defaults 0.001 and `lr * 0.3^5`; `final-lr=` is the older name of
+  `lr-end=`). The first 1000 batches of a run always ramp up to `lr` (not with
+  `dual=0` or `arch=small`), since the optimiser's averages start from zero.
+- `schedule=cosine` (the default) falls from `lr` at superbatch 1 to `lr-end`
+  at the last along a cosine. `schedule=wsd` (warmup, stable, decay) rises in a
+  straight line over the first `warmup=N` superbatches, stays at `lr`, and
+  falls along a cosine to `lr-end` over the last `decay=N` superbatches; when
+  not given they are 5% and 45% of `superbatches=`, as in Stockfish's recipe.
+- `init=CHECKPOINT` starts a new run from the weights of a checkpoint: from
+  superbatch 1, with the optimiser's state (momentum and velocity) at zero and
+  the new run's own schedule, reading the data from its beginning
+  (`skip-bytes=` starts elsewhere). `resume=` is for carrying on the same run:
+  it loads the optimiser's state too, and with `start=N` keeps the run's place
+  on its learning-rate curve and in the data. So a second stage at a lower
+  learning rate is begun with `init=` and, if interrupted, carried on with
+  `resume=` from one of its own checkpoints.
+
+```bash
+trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=wsd superbatches=850 wdl=0.25 loss=sf batch=131072 lr=0.0004 lr-end=0.0000004 schedule=wsd
+trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=stage2 superbatches=100 wdl=0.25 loss=sf init=checkpoints/esper-850 lr=0.0001
+```
 
 `bt4sf-850.esprnet` was trained this way on 37 files of the Leela data in
 Stockfish's recipe with the scores relabelled by Leela's BT4 network (572 GB): 20
