@@ -164,9 +164,14 @@ class Player:
             pass
 
 
-def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None):
-    """Returns (result for white: 1, 0.5 or 0; reason)."""
-    board = chess.Board(fen)
+def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess960=False):
+    """Returns (result for white: 1, 0.5 or 0; reason).
+
+    With chess960 the board follows Chess960 castling rules, and python-chess
+    turns UCI_Chess960 on in both engines (it manages that option itself, from
+    the board) and exchanges castling moves as the king taking its own rook.
+    """
+    board = chess.Board(fen, chess960=chess960)
     clocks = {chess.WHITE: base_s, chess.BLACK: base_s}
     players = {chess.WHITE: white, chess.BLACK: black}
     for p in players.values():

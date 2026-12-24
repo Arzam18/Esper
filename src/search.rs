@@ -80,6 +80,11 @@ const SF_EVAL_SCALE: bool = true;
 /// x1.28 with every piece on the board). Off: only the 50-move fade, as for a
 /// small network. The network's SCALE has to be chosen to match either way.
 const SF_SCALE_BUCKETED: bool = true;
+/// Lazy SMP as in current Stockfish: every helper thread searches every depth
+/// (no depth skipping), and the vote for the thread to play weighs a thread
+/// by its score alone, not by its depth as well. Only matters with more than
+/// one thread. Off until a multi-thread match has measured it.
+const SF_SMP_PLAIN: bool = false;
 /// Order the root's moves with the ordinary move picker on every visit, as
 /// Stockfish does, so history learned in the subtree moves a root move up.
 /// Off: the root walks its stored list, ordered only by past scores.
@@ -173,7 +178,10 @@ const RACE_MIN_SHARE: f64 = 60.0;
 /// with a 25 ms instead of 10 ms move overhead). On lichess, though, Stockfish's
 /// limits let a 60+1 game spend 14 s of a 32 s clock on a recapture (two ways
 /// to take, best move flipping between them) and lose on time.
-const TM_GUARD: bool = true;
+/// Off since December 2026: turning it off gained 28.1 +/- 12.9 Elo at 8+0.08
+/// (582 games, no time forfeits, on machines with no network lag). Turn it
+/// back on if games are lost on time where there is lag.
+const TM_GUARD: bool = false;
 /// The lag reserve may leave no less than this share of the clock to plan
 /// with. A reserve larger than the clock cannot be paid by moving fast: the
 /// game is lost on time unless the lag drops, and lag that high is usually a
@@ -3684,7 +3692,7 @@ impl Searcher {
         for depth in 1..=max_depth {
             // Lazy SMP depth skipping: spread helper threads across depths instead
             // of having every helper search the exact same depth in lockstep.
-            if !main && depth > 1 {
+            if !main && depth > 1 && !SF_SMP_PLAIN {
                 let mut at_or_past = 0usize;
                 for i in 0..self.threads {
                     if i != self.id && self.shared.depths[i].0.load(Relaxed) as i32 >= depth {
@@ -4009,7 +4017,8 @@ fn best_thread(results: &[ThreadResult]) -> usize {
         let mut total = 0i64;
         for r in results.iter().filter(|r| valid(r) && r.best_score > -MATE_BOUND) {
             if r.best_pv[0] == mv {
-                total += (r.best_score - min_score + 14) as i64 * r.completed_depth as i64;
+                total += (r.best_score - min_score + 14) as i64
+                    * if SF_SMP_PLAIN { 1 } else { r.completed_depth as i64 };
             }
         }
         total

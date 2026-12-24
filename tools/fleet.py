@@ -47,7 +47,12 @@ More:
   and go while a test runs;
 * with --ref-nps N a worker measures its speed with `bench` and scales the time
   control by N over its nodes per second, so a slow machine plays a
-  proportionally longer clock. Without it every machine plays --tc as given.
+  proportionally longer clock. Without it every machine plays --tc as given;
+* `submit --chess960` (or --variant chess960) plays Chess960: the openings
+  are the 960 start positions unless --openings names a file of Chess960 FENs,
+  and both engines run with UCI_Chess960 on. The hub needs a fleet.py that
+  knows the variant, and every worker that should play a sprt.py that does
+  too: an older hub is not sent the test, an older worker is not given it.
 
 SPSA: `spsa` queues a tuning run of the src/tune.rs parameters of one commit
 on the same hub, played by the same workers (one queue for both kinds):
@@ -119,6 +124,11 @@ HEX = re.compile(r"\A[0-9a-f]{40,64}\Z")
 BIG_FILE = 1 << 20
 # rustc flags of a build for the machine it runs on.
 NATIVE = ["-C", "target-cpu=native"]
+# What a test can ask for beyond what every fleet.py could always do. A worker
+# names the ones it can do in the X-Can header of its requests, the hub lists
+# its own in the answer to /have; a test that needs one is kept from the rest.
+CAPABILITIES = ("chess960", "threads")
+VARIANTS = ("standard", "chess960")
 
 
 def load_sprt():
@@ -149,6 +159,40 @@ def sha256_file(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def engine_threads(spec):
+    """The most search threads an engine of this test runs with."""
+    return max([1] + [int(o.get("Threads", 1)) for o in spec.get("options", {}).values()])
+
+
+def needs(spec):
+    """The capabilities a worker must have to play this test."""
+    wanted = {spec["variant"]} if spec.get("variant") else set()
+    if engine_threads(spec) > 1:  # a worker has to play fewer games at once: an old one would not
+        wanted.add("threads")
+    return wanted
+
+
+def chess960_start(n):
+    """Chess960 start position number n (0..959, Scharnagl's numbering; 518 is the standard one)
+    as a Shredder-FEN: the castling rights name the rooks' files."""
+    rank = [None] * 8
+    n, light = divmod(n, 4)
+    rank[2 * light + 1] = "b"
+    n, dark = divmod(n, 4)
+    rank[2 * dark] = "b"
+    n, queen = divmod(n, 6)
+    free = [i for i in range(8) if rank[i] is None]
+    rank[free[queen]] = "q"
+    free = [i for i in range(8) if rank[i] is None]
+    first, second = [(a, b) for a in range(5) for b in range(a + 1, 5)][n]
+    rank[free[first]] = rank[free[second]] = "n"
+    for i, piece in zip([i for i in range(8) if rank[i] is None], "rkr"):
+        rank[i] = piece
+    back = "".join(rank)
+    rooks = "".join("abcdefgh"[i] for i in (back.rindex("r"), back.index("r")))  # king's side first
+    return f"{back}/pppppppp/8/8/8/8/PPPPPPPP/{back.upper()} w {rooks.upper()}{rooks} - 0 1"
 
 
 def write_json(path, data):
@@ -196,15 +240,20 @@ class Run:
     def title(self):
         s = self.spec
         how = f"{s['nodes']} nodes" if s["nodes"] else f"tc {s['tc']}"
+        if s.get("variant"):
+            how += f"  {s['variant']}"
         return f"{self.id}  {s['names']['new']} vs {s['names']['base']}  {how}"
 
     def describe(self):
         """What a worker needs to know to play."""
         s = self.spec
         base_s, inc_s = (float(x) for x in s["tc"].split("+"))
-        return {"id": self.id, "kind": self.kind, "commits": s["commits"], "embeds": s["embeds"],
-                "options": s["options"], "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"],
-                "ref_nps": s["ref_nps"], "stopped": False}
+        d = {"id": self.id, "kind": self.kind, "commits": s["commits"], "embeds": s["embeds"],
+             "options": s["options"], "base_s": base_s, "inc_s": inc_s, "nodes": s["nodes"],
+             "ref_nps": s["ref_nps"], "stopped": False}
+        if s.get("variant"):  # absent for standard chess, as it always was
+            d["variant"] = s["variant"]
+        return d
 
     def resubmit(self, spec):
         """The same test submitted again: a note, or None if there is nothing more to play."""
@@ -744,6 +793,8 @@ class Hub:
                 return {"error": f"the test lacks {key}"}
         if not HEX.match(spec["id"] + "0" * 24) or not spec["openings" if game else "positions"]:
             return {"error": "malformed test"}
+        if spec.get("variant") and (spec["variant"] not in CAPABILITIES or cls is not Run):
+            return {"error": f"cannot run a {spec['variant']!r} {cls.kind} test (is the hub's fleet.py older than yours?)"}
         missing = [f"{k}/{n}" for k, n in self.needed(spec) if not HEX.match(n) or not os.path.exists(self.file(k, n))]
         if missing:
             return {"error": "files not uploaded: " + ", ".join(missing)}
@@ -810,6 +861,10 @@ def make_handler(hub, token):
             self.reply(403, {"error": "wrong token"})
             return False
 
+        def can(self):
+            """The capabilities the client says it has."""
+            return set(self.headers.get("X-Can", "").split(","))
+
         def stored(self):
             """(kind, name) when the path names a stored file, else None."""
             parts = self.path.strip("/").split("/")
@@ -825,7 +880,9 @@ def make_handler(hub, token):
             if parts == ["test"]:
                 with hub.lock:
                     run = hub.current()
-                    self.reply(200, run.describe() if run else {"id": None, "stopped": True})
+                    # A worker that cannot play the test (an older fleet.py) is told there is none.
+                    able = run is not None and needs(run.spec) <= self.can()
+                    self.reply(200, run.describe() if able else {"id": None, "stopped": True})
             elif len(parts) == 2 and parts[0] == "book" and HEX.match(parts[1]):
                 path = os.path.join(hub.dir, "tests", parts[1] + ".book.jsonl")
                 with hub.lock:
@@ -875,7 +932,8 @@ def make_handler(hub, token):
                 if self.path == "/have":
                     self.reply(200, {"missing": [[k, n] for k, n in body["files"]
                                                  if not (k in ("src", "blob") and HEX.match(n)
-                                                         and os.path.exists(hub.file(k, n)))]})
+                                                         and os.path.exists(hub.file(k, n)))],
+                                     "can": list(CAPABILITIES)})
                 elif self.path == "/submit":
                     self.reply(200, hub.submit(body["spec"]))
                 elif self.path == "/stop":
@@ -885,6 +943,8 @@ def make_handler(hub, token):
                     with hub.lock:
                         run = hub.runs.get(body.get("test"))
                         if run is None or run.state != "running":
+                            self.reply(200, {"stop": True})
+                        elif self.path == "/task" and not needs(run.spec) <= self.can():
                             self.reply(200, {"stop": True})
                         elif self.path == "/task":
                             self.reply(200, run.take(worker))
@@ -981,6 +1041,7 @@ class Link:
         if not self.token:
             sys.exit("give --token (or set FLEET_TOKEN): the one the hub printed when it started")
         self.name = getattr(args, "name", None) or platform.node() or "client"
+        self.can = ()  # a worker's capabilities, sent with every request
         self.tunnel = None
         if args.via:
             if not shutil.which("ssh"):
@@ -996,6 +1057,8 @@ class Link:
         if self.tunnel:
             self.tunnel.ensure()
         req = urllib.request.Request(self.server + path, headers={"X-Token": self.token}, method=method)
+        if self.can:
+            req.add_header("X-Can", ",".join(self.can))
         if body is not None:
             req.data = json.dumps(dict(body, worker=self.name)).encode()
             req.add_header("Content-Type", "application/json")
@@ -1139,6 +1202,10 @@ def engine_options(pairs, files):
 def load_openings(args):
     if "+" not in args.tc:
         sys.exit("--tc is base+increment, as in 8+0.08")
+    if getattr(args, "variant", "standard") == "chess960" and not args.openings:
+        openings = [chess960_start(n) for n in range(960)]
+        random.Random(args.seed).shuffle(openings)
+        return openings
     path = args.openings or os.path.join(HERE, "openings.txt")
     if not os.path.exists(path):
         sys.exit(f"no openings file {path}: give --openings FILE (one FEN per line; "
@@ -1155,10 +1222,29 @@ def make_spec(args):
     files, commits, embeds = {}, {}, {}
     for side in ("new", "base"):
         add_commit(getattr(args, side), args, files, commits, embeds, side)
-    options = {side: engine_options(args.option + extra, files)
+    both = list(args.option)
+    threads = getattr(args, "threads", 1)
+    if threads != 1:
+        if threads < 1:
+            sys.exit("--threads must be at least 1")
+        both.append(f"Threads={threads}")
+    if getattr(args, "hash", None):
+        both.append(f"Hash={args.hash}")
+    options = {side: engine_options(both + extra, files)
                for side, extra in (("new", args.new_option), ("base", args.base_option))}
+    for side, o in options.items():
+        if not str(o["Threads"]).isdigit() or int(o["Threads"]) < 1:
+            sys.exit(f"option Threads={o['Threads']} for {side}: expected a whole number of at least 1")
+        o["Threads"] = int(o["Threads"])
     if commits["new"] == commits["base"] and options["new"] == options["base"]:
         sys.exit("new and base are the same commit with the same options: nothing to compare")
+    if any(k.lower() == "uci_chess960" for o in options.values() for k in o):
+        sys.exit("UCI_Chess960 is not set as an option (python-chess manages it): use --chess960")
+    variant = None if args.variant == "standard" else args.variant
+    if variant == "chess960":
+        for side in ("new", "base"):
+            if "UCI_Chess960" not in (git("show", f"{commits[side]}:src/uci.rs", check=False) or ""):
+                sys.exit(f"--{side} {getattr(args, side)} has no UCI_Chess960 option: it cannot play Chess960")
 
     def label(side):
         extra = {k: (v["name"] if isinstance(v, dict) else v) for k, v in options[side].items()
@@ -1168,6 +1254,8 @@ def make_spec(args):
     signature = {"commits": commits, "embeds": embeds, "options": options, "tc": args.tc, "nodes": args.nodes,
                  "elo0": args.elo0, "elo1": args.elo1, "alpha": args.alpha, "beta": args.beta,
                  "openings": openings, "ref_nps": args.ref_nps}
+    if variant:  # left out for standard chess, so such a test is what it always was, id and all
+        signature["variant"] = variant
     test_id = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
     spec = dict(signature, id=test_id, names={"new": label("new"), "base": label("base")},
                 max_games=args.max_games, lease=args.lease)
@@ -1295,7 +1383,12 @@ def follow(link, test_id, every):
 
 def send_spec(link, spec, files):
     """Upload what the hub lacks, then queue the test; the hub's answer."""
-    missing = link.json("/have", {"files": [list(k) for k in files]})["missing"]
+    have = link.json("/have", {"files": [list(k) for k in files]})
+    lacking = needs(spec) - set(have.get("can", ()))
+    if lacking:
+        sys.exit(f"the hub's fleet.py is older than this one and cannot run a {', '.join(sorted(lacking))} test: "
+                 "update it there and restart the hub")
+    missing = have["missing"]
     for kind, name in missing:
         source = files[(kind, name)]
         size = len(source) if isinstance(source, bytes) else os.path.getsize(source)
@@ -1315,7 +1408,7 @@ def submit_main(args):
         s = spec
         how = "nodes %d" % s["nodes"] if s["nodes"] else "tc " + s["tc"]
         print(f"test {answer['id']}: {answer['note']}\n  new  {s['names']['new']}\n  base {s['names']['base']}\n  "
-              f"{how}, {len(s['openings'])} openings, "
+              f"{how}, {len(s['openings'])} {s['variant'] + ' ' if s.get('variant') else ''}openings, "
               f"SPRT elo0={s['elo0']} elo1={s['elo1']} alpha={s['alpha']} beta={s['beta']}, "
               f"at most {s['max_games']} games", flush=True)
         if answer.get("summary"):
@@ -1746,6 +1839,17 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     """Play pairs of one test until the hub says stop. True if it ended, False if the hub went away."""
     spsa = test.get("kind", "sprt") == "spsa"
     sides = ("engine",) if spsa else ("new", "base")
+    variant = test.get("variant")
+    # The hub keeps such a test from a worker that did not say it can play it; refuse all the same.
+    if variant and (variant not in link.can or spsa):
+        raise RuntimeError(f"this worker cannot play a {variant} test: update its fleet.py and sprt.py")
+    game = {"chess960": True} if variant == "chess960" else {}  # more arguments for sprt.play_game
+    # An engine with several search threads takes that many cores: play that many fewer games at once.
+    threads = engine_threads(test)
+    if threads > 1:
+        if "threads" not in link.can:
+            raise RuntimeError(f"this worker cannot play a {threads}-thread test: update its fleet.py")
+        concurrency = max(1, concurrency // threads)
     engines = {}
     for side in sides:
         nets = [v["file"] for k, v in test["options"][side].items() if isinstance(v, dict) and k == "EvalFile"]
@@ -1758,9 +1862,12 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     # launch of a new binary can take many seconds (Windows Defender scans it).
     for engine in set(engines.values()):
         try:
-            subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=300)
+            listed = subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=300).stdout
         except (OSError, subprocess.SubprocessError) as e:
             print(f"warm-up of {engine} failed: {e}", flush=True)
+            continue
+        if variant == "chess960" and "UCI_Chess960" not in listed:
+            raise RuntimeError(f"{engine} has no UCI_Chess960 option: it cannot play Chess960")
     base_s, inc_s, nodes = test["base_s"], test["inc_s"], test["nodes"]
     if test.get("ref_nps") and not nodes:
         nps = bench_nps(engines[sides[-1]])
@@ -1769,7 +1876,10 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
             base_s, inc_s = base_s * factor, inc_s * factor
             print(f"bench {nps} nps: time control scaled by {factor:.2f} to {base_s:.2f}+{inc_s:.3f}", flush=True)
     what = f"{nodes} nodes a move" if nodes else f"{base_s:g}+{inc_s:g}"
-    print(f"{'SPSA run' if spsa else 'test'} {test['id']}: playing {what} on {concurrency} threads", flush=True)
+    if variant:
+        what = f"{variant} at {what}"
+    print(f"{'SPSA run' if spsa else 'test'} {test['id']}: playing {what}, {concurrency} games at once"
+          + (f", {threads} threads an engine" if threads > 1 else ""), flush=True)
     over, gone, played = threading.Event(), threading.Event(), [0]
 
     def ask(path, body):
@@ -1855,8 +1965,8 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
                 if "wait" in task:
                     time.sleep(task["wait"])
                     continue
-                r1, why1 = sprt.play_game(task["fen"], new, base, base_s, inc_s, nodes=nodes)
-                r2, why2 = sprt.play_game(task["fen"], base, new, base_s, inc_s, nodes=nodes)
+                r1, why1 = sprt.play_game(task["fen"], new, base, base_s, inc_s, nodes=nodes, **game)
+                r2, why2 = sprt.play_game(task["fen"], base, new, base_s, inc_s, nodes=nodes, **game)
                 if why1.startswith(("time forfeit", "engine error", "illegal")):
                     why1 += " (new)" if r1 == 0.0 else " (base)"
                 if why2.startswith(("time forfeit", "engine error", "illegal")):
@@ -1955,6 +2065,8 @@ def work_main(args):
     cache = os.path.abspath(os.path.expanduser(args.cache))
     os.makedirs(cache, exist_ok=True)
     link = Link(args)
+    # Chess960 needs a sprt.py whose play_game takes the variant (a worker may have a new fleet.py beside an old one).
+    link.can = tuple(c for c in CAPABILITIES if c != "chess960" or "chess960" in sprt.play_game.__code__.co_varnames)
     print(f"worker {link.name}: {args.concurrency} threads, cache {cache}, hub {args.via or args.hub}", flush=True)
     failed, waiting = None, False
     try:
@@ -2008,12 +2120,19 @@ def main():
     s.add_argument("--base", required=True, help="reference commit")
     s.add_argument("--tc", default="8+0.08", help="base+increment in seconds (default 8+0.08)")
     s.add_argument("--nodes", type=int, help="search this many nodes per move instead of using a clock")
+    s.add_argument("--threads", type=int, default=1,
+                   help="search threads of both engines (default 1); a worker plays that many fewer games at once")
+    s.add_argument("--hash", type=int, help="hash table of both engines in MB (default 16)")
     s.add_argument("--elo0", type=float, default=0.0)
     s.add_argument("--elo1", type=float, default=5.0)
     s.add_argument("--alpha", type=float, default=0.05)
     s.add_argument("--beta", type=float, default=0.05)
     s.add_argument("--max-games", type=int, default=40000)
-    s.add_argument("--openings", help="file with one FEN per line (default tools/openings.txt)")
+    s.add_argument("--openings", help="file with one FEN per line (default tools/openings.txt; "
+                                      "with --chess960 the 960 start positions)")
+    s.add_argument("--variant", choices=VARIANTS, default="standard", help="the game played (default standard)")
+    s.add_argument("--chess960", dest="variant", action="store_const", const="chess960",
+                   help="the same as --variant chess960")
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--option", action="append", default=[], help="NAME=VALUE for both engines (@FILE sends a file)")
     s.add_argument("--new-option", action="append", default=[], help="NAME=VALUE for the new engine")
