@@ -214,6 +214,9 @@ const CORR_SIZE: usize = 65536;
 #[allow(dead_code)]
 const CORR_LIMIT: i32 = 96 * 256;
 const NO_CONT: usize = usize::MAX;
+/// The material (521 per pawn plus Stockfish's piece values) at which
+/// `T_EvalMaterial` leaves the evaluation unchanged.
+const EVAL_MATERIAL_MID: i32 = 16000;
 /// Multi-cut (off by default: it cost about 80 Elo in testing): prune a cut node when `MC_CUTOFFS` of its first `MC_CANDIDATES`
 /// moves fail high at reduced depth.
 const MULTI_CUT: bool = false;
@@ -1823,8 +1826,20 @@ impl Searcher {
     fn scale_eval(&self, raw: i32, pos: &Position) -> i32 {
         if self.nnue.is_small() && !(SF_SCALE_BUCKETED && SF_EVAL_SCALE && self.nnue.is_bucketed()) {
             // A small network is trained to give the score directly; only the
-            // fade towards a 50-move draw is applied.
-            let v = raw - fade50(raw, pos.rule50);
+            // fade towards a 50-move draw is applied, and `T_EvalMaterial` when set.
+            let mut v = raw;
+            let mat_scale = tune::T_EvalMaterial.get();
+            if mat_scale != 0 {
+                // Stockfish's material scaling, centred on EVAL_MATERIAL_MID so
+                // that the network's own scale holds in an average middlegame.
+                const VAL: [i32; 7] = [0, 208, 781, 825, 1276, 2538, 0];
+                let mut material = 521 * popcount(pos.by_type[PAWN]) as i32;
+                for pt in KNIGHT..=QUEEN {
+                    material += VAL[pt] * popcount(pos.by_type[pt]) as i32;
+                }
+                v = (v as i64 * (mat_scale + material) as i64 / (mat_scale + EVAL_MATERIAL_MID) as i64) as i32;
+            }
+            v -= fade50(v, pos.rule50);
             return v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
         }
         if SF_EVAL_SCALE {

@@ -134,6 +134,9 @@ params! {
     T_TimeInstability = 2160, 1000, 3500;
     T_TimeOptScale = 1000, 700, 1300;
     T_TimeMaxScale = 1000, 700, 1300;
+    // Material scaling of a bucketed network's output: raw * (this + material)
+    // / (this + 16000). 0 turns it off (the network's output is used as it is).
+    T_EvalMaterial = 0, 0, 400000;
 }
 
 /// Values for king-bucketed networks where they differ from the defaults above
