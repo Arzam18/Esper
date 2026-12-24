@@ -83,8 +83,10 @@ const SF_SCALE_BUCKETED: bool = true;
 /// Lazy SMP as in current Stockfish: every helper thread searches every depth
 /// (no depth skipping), and the vote for the thread to play weighs a thread
 /// by its score alone, not by its depth as well. Only matters with more than
-/// one thread. Off until a multi-thread match has measured it.
-const SF_SMP_PLAIN: bool = false;
+/// one thread. A 4-thread match at 8+0.08 was stopped level after 360 games
+/// (+3.9 +/- 12.5 Elo), so this is on for matching Stockfish, not for a
+/// measured gain.
+const SF_SMP_PLAIN: bool = true;
 /// Order the root's moves with the ordinary move picker on every visit, as
 /// Stockfish does, so history learned in the subtree moves a root move up.
 /// Off: the root walks its stored list, ordered only by past scores.
