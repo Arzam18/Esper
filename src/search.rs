@@ -195,6 +195,34 @@ const TM_GUARD: bool = false;
 /// leaves a long game's late, genuinely lag-starved moves nearly as they were.
 const LAG_MIN_TIME_LEFT_SHARE: f64 = 0.1;
 
+/// With less than a minute left, a search that was pondering stops as soon as
+/// its target has passed on `ponderhit`, in mid-iteration, unless that
+/// iteration failed low or changed the best move. The target is otherwise only
+/// looked at between iterations: a hit usually lands inside a long one, which
+/// then ran to its end on our clock. In a 30 s game that took 3.4 of the 14.5 s
+/// searched after ponder hits.
+const TM_HIT_STOP: bool = true;
+/// Without increment, a search whose score is flat gets no more than its
+/// planned time (`flat_score`). The factors that stretch a think (best move
+/// changing, effort spread out) also fire when several moves are equally good,
+/// and there the extra time finds nothing: a level 60 s game spent 1.9 s and
+/// 1.8 s on two such moves, 2.5 and 4.9 times the plan, and was lost on time at
+/// move 131, about seven moves short of a 50-move draw.
+const TM_FLAT_CAP: bool = true;
+/// Scores within this much of each other (a tenth of a pawn) are flat.
+const FLAT_SPREAD: i32 = NORMALIZE_PAWN / 10;
+
+/// Whether the score has stood still: the last move's (`prev`, `NONE` if there
+/// was no search before), the last four iterations' and the newest one all lie
+/// within `FLAT_SPREAD`.
+fn flat_score(prev: i32, iters: &[i32; 4], best: i32) -> bool {
+    if prev == NONE {
+        return false;
+    }
+    let (lo, hi) = iters.iter().fold((prev.min(best), prev.max(best)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    hi - lo <= FLAT_SPREAD
+}
+
 /// The time to plan with once `lag_reserve` is set aside from the clock `t`
 /// and the increments still expected, and whether the reserve was cut down to
 /// leave `LAG_MIN_TIME_LEFT_SHARE` of the clock.
@@ -501,10 +529,17 @@ pub struct Searcher {
     movetime: Option<u64>,
     /// Average score of the best root move, for the next move's time management.
     pub avg_score: i32,
-    /// Twice the latest planned time; past it a stable iteration is cut short.
+    /// Past this a stable iteration is cut short (`TM_HIT_STOP`).
     soft_deadline: u64,
     /// The current iteration failed low or changed the best move.
     iter_unstable: bool,
+    /// The current iteration failed low.
+    iter_failed_low: bool,
+    /// The clock has no increment and no move count (sudden death).
+    zero_inc: bool,
+    /// Past this a search with a flat score is cut short, unless the current
+    /// iteration failed low (`TM_FLAT_CAP`).
+    flat_deadline: u64,
     root_nodes: Box<[u64; 4096]>,
     nmp_min_ply: usize,
     /// Precomputed reciprocals for `lmr_divisor(0..=16)`.
@@ -1712,6 +1747,9 @@ impl Searcher {
             avg_score: -INF,
             soft_deadline: u64::MAX,
             iter_unstable: false,
+            iter_failed_low: false,
+            zero_inc: false,
+            flat_deadline: u64::MAX,
             root_nodes: vec![0u64; 4096].into_boxed_slice().try_into().unwrap(),
             nmp_min_ply: 0,
             lmr_recip: build_lmr_recips(),
@@ -1828,6 +1866,8 @@ impl Searcher {
         self.shared.activity[self.id].state.store(0, Relaxed);
         self.time_managed = false;
         self.soft_deadline = u64::MAX;
+        self.flat_deadline = u64::MAX;
+        self.zero_inc = false;
         self.movetime = limits.movetime.map(|mt| mt.saturating_sub(overhead).max(1));
         let us = root.stm;
         // Stockfish's TimeManagement::init, keeping a fixed reserve on the clock.
@@ -1856,6 +1896,7 @@ impl Searcher {
                 // thinking of the first 40 moves having spent what the lag of the
                 // last 59 needed.
                 let zero_inc = inc == 0.0 && limits.movestogo.is_none();
+                self.zero_inc = zero_inc;
                 let lag_moves = if zero_inc {
                     (LAG_RESERVE_UNTIL_MOVE - root.fullmove as f64).max(LAG_RESERVE_MOVES)
                 } else {
@@ -2516,6 +2557,7 @@ impl Searcher {
             || self.movetime.is_some_and(|mt| elapsed >= mt)
             || (self.completed_depth > 0
                 && (self.shared.stop_on_ponderhit.0.load(Relaxed)
+                    || (self.time_managed && elapsed >= self.flat_deadline && !self.iter_failed_low)
                     || (TM_SOFT_STOP && self.time_managed && elapsed >= self.soft_deadline && !self.iter_unstable)));
         if let Some(n) = self.limits.nodes {
             stop |= self.shared.total_nodes(self.threads) >= n;
@@ -3910,6 +3952,7 @@ impl Searcher {
                 self.search_again += 1;
             }
             self.iter_unstable = false;
+            self.iter_failed_low = false;
             let mut lines: Vec<Line> = Vec::with_capacity(multipv);
             self.root_excluded.clear();
             for pv_idx in 0..multipv {
@@ -3950,6 +3993,7 @@ impl Searcher {
                         alpha = (s - delta).max(-INF);
                         fail_highs = 0;
                         self.iter_unstable = true;
+                        self.iter_failed_low = true;
                         if main {
                             self.shared.stop_on_ponderhit.0.store(false, Relaxed);
                         }
@@ -4109,12 +4153,24 @@ impl Searcher {
                     // on the move depth 7 had already found.
                     total = total.min(FIRST_SEARCH_MAX_SOFT * self.soft_ms as f64);
                 }
+                let flat = TM_FLAT_CAP && self.zero_inc && flat_score(self.prev_avg_score, &iter_values, best);
+                if flat {
+                    total = total.min(self.soft_ms as f64);
+                }
+                // An iteration under way is cut there too, or it could run on
+                // to `hard_ms`; one that failed low is left to find out why.
+                self.flat_deadline = if flat { self.soft_ms } else { u64::MAX };
                 if root_moves.len() == 1 {
                     // A forced move needs no thought, only a reply to ponder on.
                     total = total.min((self.soft_ms as f64 * 0.1).clamp(1.0, 100.0));
                 }
                 if !SF_TIME_MANAGEMENT {
                     self.soft_deadline = (1.15 * total).min(self.hard_ms as f64) as u64;
+                } else if TM_HIT_STOP
+                    && self.limits.ponder
+                    && self.limits.time[root.stm].is_some_and(|t| (t as f64) < TM_TIGHT_MS)
+                {
+                    self.soft_deadline = total as u64;
                 }
                 tm_trace = format!(
                     "depth {depth} falling {falling:.2} reduction {reduction:.2} instability {instability:.2} effort {:.0}k/{high_effort:.2} total {total:.0}",
@@ -4580,6 +4636,22 @@ mod tests {
         let (left, starved) = lag_time_left(10_000.0, 0.0, 50.0, 190.0 * 52.0);
         assert!(starved);
         assert_eq!(left, 1_000.0);
+    }
+
+    #[test]
+    fn flat_score_needs_every_score_close() {
+        let d = FLAT_SPREAD;
+        assert!(flat_score(0, &[0; 4], 0));
+        assert!(flat_score(0, &[d, 0, d / 2, 0], d));
+        // The level does not matter, only the movement.
+        assert!(flat_score(-900, &[-900; 4], -900 + d));
+        // Falling or rising against the last move, or within this search.
+        assert!(!flat_score(d + 1, &[0; 4], 0));
+        assert!(!flat_score(0, &[0; 4], -d - 1));
+        assert!(!flat_score(0, &[0, d + 1, 0, 0], 0));
+        assert!(!flat_score(-d, &[0; 4], d));
+        // No search before this one: nothing to compare with.
+        assert!(!flat_score(NONE, &[0; 4], 0));
     }
 
     #[test]

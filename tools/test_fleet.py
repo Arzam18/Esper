@@ -179,6 +179,50 @@ class HubAndWorker(unittest.TestCase):
         self.assertEqual(fleet.needs(dict(four, variant="chess960")), {"threads", "chess960"})
         self.assertIn("threads", fleet.CAPABILITIES)
 
+    def test_tunables_need_an_able_worker(self):
+        plain = {"options": {"new": {"Threads": 1, "Hash": 16}, "base": {"Threads": 1, "Hash": 16}}}
+        tuned = {"options": {"new": {"Threads": 1, "Hash": 16, "T_LmrBase": "696"}, "base": {"Threads": 1, "Hash": 16}}}
+        self.assertEqual(fleet.needs(plain), set())
+        self.assertEqual(fleet.needs(tuned), {"tunables"})
+        # An SPSA run sets its parameters itself, as every worker always could.
+        self.assertEqual(fleet.needs(dict(tuned, kind="spsa")), set())
+        self.assertIn("tunables", fleet.CAPABILITIES)
+        with self.assertRaises(SystemExit):
+            make_spec(new_option=["Hash=8", "T_LmrBase=high"])
+
+    @unittest.skipUnless(os.environ.get("ESPER_ENGINE"), "set ESPER_ENGINE to play games")
+    def test_tunable_games(self):
+        """T_ options reach an engine that does not list them, before every game, and nothing else does."""
+        engine = os.path.abspath(os.environ["ESPER_ENGINE"])
+        s = make_spec(nodes=int(os.environ.get("ESPER_NODES", "2000")), max_games=4,
+                      new_option=["Hash=8", "T_LmrBase=696"], base_option=["T_FutBase=152"])
+        link = self.served.link(fleet.CAPABILITIES)
+        fleet.send_spec(link, s, {})
+        sent, configured = [], []
+        saved, tunables, start = fleet.build, fleet.set_tunables, sprt.Player.start
+
+        def recording_tunables(player, values):
+            sent.append(dict(values))
+            return tunables(player, values)
+
+        def recording_start(player):
+            configured.append(dict(player.options))
+            return start(player)
+
+        fleet.build, fleet.set_tunables, sprt.Player.start = lambda *a, **k: engine, recording_tunables, recording_start
+        try:
+            self.assertTrue(fleet.play_test(link, self.dir.name, link.json("/test"), 1, sprt))
+        finally:
+            fleet.build, fleet.set_tunables, sprt.Player.start = saved, tunables, start
+        run = self.served.hub.runs[s["id"]]
+        print("\n" + run.summary())
+        self.assertEqual(run.state, "finished")
+        self.assertFalse([w for w in run.reasons if w.startswith(("illegal", "engine error", "time forfeit"))])
+        self.assertTrue(configured)
+        self.assertFalse([k for o in configured for k in o if k.startswith("T_")])
+        self.assertGreaterEqual(sent.count({"T_LmrBase": "696"}), 4)
+        self.assertGreaterEqual(sent.count({"T_FutBase": "152"}), 4)
+
     @unittest.skipUnless(os.environ.get("ESPER_ENGINE"), "set ESPER_ENGINE to play games")
     def test_games(self):
         engine = os.path.abspath(os.environ["ESPER_ENGINE"])

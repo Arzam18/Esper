@@ -32,6 +32,10 @@ on the submitting machine, sent on to the workers:
     submit ... --new main --base main --nodes 100000 \
         --new-option EvalFile=@wdl25.esprnet --base-option EvalFile=@wdl75.esprnet
 
+A search parameter of src/tune.rs is an option too (`--new-option T_LmrBase=696`):
+workers send it as a raw setoption line before every game, so they need no
+`--features tune` build.
+
 More:
 
 * tests wait in a queue and run one at a time, oldest first. `status` shows
@@ -127,7 +131,7 @@ NATIVE = ["-C", "target-cpu=native"]
 # What a test can ask for beyond what every fleet.py could always do. A worker
 # names the ones it can do in the X-Can header of its requests, the hub lists
 # its own in the answer to /have; a test that needs one is kept from the rest.
-CAPABILITIES = ("chess960", "threads")
+CAPABILITIES = ("chess960", "threads", "tunables")
 VARIANTS = ("standard", "chess960")
 
 
@@ -171,6 +175,10 @@ def needs(spec):
     wanted = {spec["variant"]} if spec.get("variant") else set()
     if engine_threads(spec) > 1:  # a worker has to play fewer games at once: an old one would not
         wanted.add("threads")
+    # T_ options of a match go to the engine as raw setoption lines: an old worker would hand
+    # them to python-chess, which refuses an option the engine does not list.
+    if spec.get("kind", "sprt") != "spsa" and any(k.startswith("T_") for o in spec.get("options", {}).values() for k in o):
+        wanted.add("tunables")
     return wanted
 
 
@@ -1233,6 +1241,9 @@ def make_spec(args):
     options = {side: engine_options(both + extra, files)
                for side, extra in (("new", args.new_option), ("base", args.base_option))}
     for side, o in options.items():
+        for k, v in o.items():
+            if k.startswith("T_") and not re.fullmatch(r"-?\d+", str(v)):
+                sys.exit(f"option {k}={v} for {side}: a T_ parameter takes a whole number")
         if not str(o["Threads"]).isdigit() or int(o["Threads"]) < 1:
             sys.exit(f"option Threads={o['Threads']} for {side}: expected a whole number of at least 1")
         o["Threads"] = int(o["Threads"])
@@ -1858,6 +1869,9 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     for side in sides:
         options[side] = {k: (blob(link, cache, v["file"]) if isinstance(v, dict) else v)
                          for k, v in test["options"][side].items()}
+    # T_ parameters are set apart from the listed options, with set_tunables before every game.
+    tunables = {side: {k: v for k, v in o.items() if k.startswith("T_")} for side, o in options.items()}
+    options = {side: {k: v for k, v in o.items() if not k.startswith("T_")} for side, o in options.items()}
     # Run each engine once before the threads all start it together: the first
     # launch of a new binary can take many seconds (Windows Defender scans it).
     for engine in set(engines.values()):
@@ -1965,8 +1979,13 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
                 if "wait" in task:
                     time.sleep(task["wait"])
                     continue
-                r1, why1 = sprt.play_game(task["fen"], new, base, base_s, inc_s, nodes=nodes, **game)
-                r2, why2 = sprt.play_game(task["fen"], base, new, base_s, inc_s, nodes=nodes, **game)
+                results = []
+                for white, black in ((new, base), (base, new)):
+                    # Set before every game: an engine that failed is restarted with its defaults.
+                    set_tunables(new, tunables["new"])
+                    set_tunables(base, tunables["base"])
+                    results.append(sprt.play_game(task["fen"], white, black, base_s, inc_s, nodes=nodes, **game))
+                (r1, why1), (r2, why2) = results
                 if why1.startswith(("time forfeit", "engine error", "illegal")):
                     why1 += " (new)" if r1 == 0.0 else " (base)"
                 if why2.startswith(("time forfeit", "engine error", "illegal")):

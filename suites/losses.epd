@@ -63,3 +63,11 @@ r2q1rk1/pb3p1p/1p1b4/1B1pNp2/P2P1P2/8/4Q1PP/R4RK1 b - - bm f6; am Qe7; id "e9eDr
 # Esper (4 threads, a new process each time) picks Qxb5 8/8 at 2.6M nodes, 4/5 at 10M (Bxc4
 # once) and 2/2 at 40M, so more time is no fix.
 6r1/3q1p1k/1p1pb1rp/pPp1p3/2N1PnpP/1PPP2P1/3R1P1K/1Q3B1R b - - bm Nh5 Bxc4; am Qxb5; id "k3My6BU6.75";
+
+# cZFOQIF5 (devilfishalpha, White vs MDBOT, 0.5+0): 48.Rh2 turns a drawn endgame into a lost
+# one. After 48...a3 49.h6 Rd1+ 50.Ka2 Ka4 Black threatens mate with ...Na6-b4. Esper scored
+# it 0.00, expecting a perpetual. Stockfish (2 threads, 25 s): Ka2, g4, Rc2, Rb2 and Ra2 all
+# 0.00; after 48.Rh2 a3 White's best is -4.37.
+# Esper (4 threads, a new process each time) picks Rh2 43/100 at 0.23M nodes (as in the game,
+# 0.26 s), 33/100 at 0.5M, 15/100 at 1M, 1/50 at 2M and 0/25 at 4M, so here more time helps.
+8/8/3r4/1kn4P/p3pN2/6P1/4R3/1K6 w - - bm Ka2 g4 Rc2 Rb2 Ra2; am Rh2; id "cZFOQIF5.94";
