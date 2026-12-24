@@ -78,6 +78,10 @@ const PEEK_PREFETCH: bool = true;
 const SF_NMP: bool = true;
 // Further Stockfish-derived techniques.
 const SF_EVAL_SCALE: bool = true;
+/// Give a bucketed network's output Stockfish's material scaling too (up to
+/// x1.28 with every piece on the board). Off: only the 50-move fade, as for a
+/// small network. The network's SCALE has to be chosen to match either way.
+const SF_SCALE_BUCKETED: bool = true;
 /// Order the root's moves with the ordinary move picker on every visit, as
 /// Stockfish does, so history learned in the subtree moves a root move up.
 /// Off: the root walks its stored list, ordered only by past scores.
@@ -1817,7 +1821,7 @@ impl Searcher {
 
     #[inline]
     fn scale_eval(&self, raw: i32, pos: &Position) -> i32 {
-        if self.nnue.is_small() {
+        if self.nnue.is_small() && !(SF_SCALE_BUCKETED && SF_EVAL_SCALE && self.nnue.is_bucketed()) {
             // A small network is trained to give the score directly; only the
             // fade towards a 50-move draw is applied.
             let v = raw - fade50(raw, pos.rule50);

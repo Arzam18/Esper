@@ -2102,6 +2102,12 @@ impl NnueState {
         self.small.is_some() || self.bucketed.is_some()
     }
 
+    /// The network is a bucketed one (see `bucketed.rs`), such as the embedded one.
+    #[inline(always)]
+    pub fn is_bucketed(&self) -> bool {
+        self.bucketed.is_some()
+    }
+
     /// Start a new stack: the position at ply 0 is unrelated to anything before.
     pub fn reset(&mut self) {
         if let Some(s) = &mut self.small {
