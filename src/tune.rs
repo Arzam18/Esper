@@ -117,7 +117,7 @@ params! {
     T_LmrTtPv = 3200, 1800, 4600;
     T_LmrCutNode = 4133, 2000, 6000;
     T_LmrStatMult = 430, 200, 750;
-    T_LmpScale = 1022, 600, 1600;
+    T_LmpScale = 1024, 600, 1600;
     T_NmpBase = 373, 180, 650;
     T_ProbCutMargin = 230, 120, 400;
     T_HistPruneMult = 4337, 2000, 7000;

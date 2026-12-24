@@ -2,6 +2,10 @@
 
 use crate::bitboard::*;
 
+/// Keep an en passant square after a double push only when a legal capture
+/// exists, as Stockfish does, so positions that differ only by an
+/// uncapturable square share a key.
+const EP_LEGAL_ONLY: bool = true;
 pub const WHITE: usize = 0;
 pub const BLACK: usize = 1;
 
@@ -481,7 +485,7 @@ impl Position {
             dst.rule50 = 0;
             if flag == FLAG_DOUBLE {
                 let epsq = (from + to) / 2;
-                if pawn_attacks(us, epsq) & self.pieces(them, PAWN) != 0 {
+                if self.ep_after_push(us, from, epsq) {
                     dst.ep = epsq as u8;
                     dst.key ^= ZOBRIST.ep[epsq & 7];
                 }
@@ -558,6 +562,24 @@ impl Position {
         self.key_after(m) ^ if resets { 0 } else { key50(self.rule50 as u32 + 1) }
     }
 
+    /// Does a double push by `us` from `from` over `epsq` leave an en passant
+    /// square? Stockfish's rule: an enemy pawn attacks the square, the push
+    /// does not uncover a check on the enemy king, and one of those pawns is
+    /// free to capture (not pinned, or pinned along the line through the square).
+    /// With `EP_LEGAL_ONLY` off, an attacking pawn is enough.
+    #[inline]
+    fn ep_after_push(&self, us: usize, from: usize, epsq: usize) -> bool {
+        let them = us ^ 1;
+        let pawns = pawn_attacks(us, epsq) & self.pieces(them, PAWN);
+        if pawns == 0 || !EP_LEGAL_ONLY {
+            return pawns != 0;
+        }
+        let ksq = self.king_sq(them);
+        let not_blockers = !self.blockers_for_king[them];
+        let no_discovery = bit(from) & not_blockers != 0 || (from & 7) == (ksq & 7);
+        no_discovery && pawns & (not_blockers | line(epsq, ksq)) != 0
+    }
+
     /// Zobrist key of the position after playing `m`, without updating check/pin info.
     #[inline]
     pub fn key_after(&self, m: Move) -> u64 {
@@ -566,7 +588,6 @@ impl Position {
             return self.make(m).key;
         }
         let us = self.stm;
-        let them = us ^ 1;
         let (from, to) = (m.from(), m.to());
         let pc = self.board[from] as usize;
         let mut k = self.key ^ ZOBRIST.side;
@@ -580,7 +601,7 @@ impl Position {
         }
         if piece_type(pc as u8) == PAWN && flag == FLAG_DOUBLE {
             let epsq = (from + to) / 2;
-            if pawn_attacks(us, epsq) & self.pieces(them, PAWN) != 0 {
+            if self.ep_after_push(us, from, epsq) {
                 k ^= ZOBRIST.ep[epsq & 7];
             }
         }

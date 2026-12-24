@@ -82,6 +82,19 @@ const SF_EVAL_SCALE: bool = true;
 /// Stockfish does, so history learned in the subtree moves a root move up.
 /// Off: the root walks its stored list, ordered only by past scores.
 const SF_ROOT_PICKER: bool = true;
+/// Hindsight depth changes as in current Stockfish: also when in check (on the
+/// evaluation carried from two plies back) and, for the extra ply, when an
+/// evaluation is missing; plus one ply back for a reduced move whose static
+/// evaluation gain beats every reduced sibling before it.
+const SF_HINDSIGHT_FULL: bool = true;
+/// Evasions scored as in current Stockfish: captures by victim only, quiet
+/// moves by main history plus the first continuation history.
+const SF_EVASION_SCORE: bool = true;
+/// Internal iterative reduction without the follow-PV condition (Stockfish 7021e3f).
+const SF_IIR_PLAIN: bool = true;
+/// Quiescence search as in current Stockfish: an exact 0 for a draw, and an
+/// en passant capture counted as winning nothing in the futility test.
+const SF_QS_EXACT: bool = true;
 const SF_CORRECTION: bool = true;
 const SF_TT_CUTOFF: bool = true;
 const SF_SMALL_PROBCUT: bool = true;
@@ -320,6 +333,9 @@ struct Stack {
     stat_score: i32,
     /// This node lies on the previous iteration's principal variation.
     follow_pv: bool,
+    /// Stockfish's evalRecord: the best static evaluation gain among this
+    /// node's reduced moves so far (NONE before the first).
+    eval_record: i32,
     /// Stockfish's ss->ttPv: this position is or was on a principal variation.
     tt_pv: bool,
     /// Stockfish's priorNMPFailHigh.
@@ -1230,8 +1246,12 @@ impl Picker {
             }
             let pc = unsafe { *pos.board.get_unchecked(m.from()) } as usize;
             let v = if m.is_capture_stage() {
-                let victim = if m.flag() == FLAG_EP { PAWN } else { piece_type(unsafe { *pos.board.get_unchecked(m.to()) }) };
-                PIECE_VALUE[victim] - (pc & 7) as i32 + (1 << 28)
+                if SF_EVASION_SCORE {
+                    PIECE_VALUE[piece_type(unsafe { *pos.board.get_unchecked(m.to()) })] + (1 << 28)
+                } else {
+                    let victim = if m.flag() == FLAG_EP { PAWN } else { piece_type(unsafe { *pos.board.get_unchecked(m.to()) }) };
+                    PIECE_VALUE[victim] - (pc & 7) as i32 + (1 << 28)
+                }
             } else {
                 let idx = pc * 64 + m.to();
                 let (bf, ph, h1) = unsafe {
@@ -1241,7 +1261,7 @@ impl Picker {
                         ld(c1.get_unchecked(idx)),
                     )
                 };
-                2 * bf + 2 * ph + h1
+                if SF_EVASION_SCORE { bf + h1 } else { 2 * bf + 2 * ph + h1 }
             };
             self.put(out, Ext { v, m, _pad: 0 });
             out += 1;
@@ -1448,6 +1468,7 @@ impl Searcher {
                     reduction: 0,
                     stat_score: 0,
                     follow_pv: false,
+                    eval_record: NONE,
                     tt_pv: false,
                     prior_nmp_fail_high: 0,
                     cont_block: 0,
@@ -2288,7 +2309,7 @@ impl Searcher {
         let pos = self.pos_at(ply);
         let in_check = pos.checkers != 0;
         if self.is_draw(ply) == DrawState::Draw {
-            return self.draw_score();
+            return if SF_QS_EXACT { 0 } else { self.draw_score() };
         }
         if ply >= MAX_PLY {
             return if in_check { 0 } else { self.evaluate(ply) };
@@ -2378,7 +2399,8 @@ impl Searcher {
                     if move_count > 2 {
                         continue;
                     }
-                    let victim = if m.flag() == FLAG_EP { PAWN } else { piece_type(pos.board[m.to()]) };
+                    let victim =
+                        if m.flag() == FLAG_EP && !SF_QS_EXACT { PAWN } else { piece_type(pos.board[m.to()]) };
                     let fut = futility_base + PIECE_VALUE[victim];
                     if fut <= alpha {
                         best = best.max(fut);
@@ -2508,6 +2530,7 @@ impl Searcher {
         unsafe { &mut *ssp }.stat_score = 0;
         unsafe { &mut *ssp }.move_count = 0;
         unsafe { &mut *ssp.wrapping_add(1) }.prior_nmp_fail_high = 0;
+        unsafe { &mut *ssp }.eval_record = NONE;
         // Worked out for every kind of node, as Stockfish does: a singular search
         // runs as a non-PV node on this same stack entry and must leave the flag
         // as the PV node set it.
@@ -2647,7 +2670,31 @@ impl Searcher {
         // Guard against `NONE` (32002) when in check or before the first evaluated ply.
         let prev_eval = if ply >= 1 { unsafe { &mut *ssp.wrapping_sub(1) }.static_eval } else { NONE };
         let opponent_worsening = !in_check && static_eval != NONE && prev_eval != NONE && static_eval > -prev_eval;
-        if SF_HINDSIGHT && !in_check && excluded.is_none() && static_eval != NONE && prev_eval != NONE {
+        if SF_HINDSIGHT && SF_HINDSIGHT_FULL {
+            // A missing evaluation counts as no difference, as in Stockfish.
+            let diff = if static_eval != NONE && prev_eval != NONE { static_eval + prev_eval } else { 0 };
+            if prior_reduction >= 3 && diff <= 0 {
+                depth += 1;
+            }
+            if prior_reduction >= 2 && depth >= 2 && diff > 166 {
+                depth -= 1;
+            }
+            if prior_reduction >= 1
+                && ply >= 1
+                && !in_check
+                && !self.pos[ply - 1].in_check()
+                && unsafe { &mut *ssp.wrapping_sub(1) }.excluded.is_none()
+            {
+                let gain = -diff;
+                let record = &mut unsafe { &mut *ssp.wrapping_sub(1) }.eval_record;
+                if *record == NONE {
+                    *record = gain;
+                } else if gain > *record {
+                    *record = gain;
+                    depth += 1;
+                }
+            }
+        } else if SF_HINDSIGHT && !in_check && excluded.is_none() && static_eval != NONE && prev_eval != NONE {
             if prior_reduction >= 3 && !opponent_worsening {
                 depth += 1;
             }
@@ -2803,7 +2850,7 @@ impl Searcher {
             improving |= static_eval >= beta;
 
             // Internal iterative reduction
-            if !unsafe { &mut *ssp }.follow_pv && !all_node && depth >= 6 && tt_move.is_none() {
+            if (SF_IIR_PLAIN || !unsafe { &mut *ssp }.follow_pv) && !all_node && depth >= 6 && tt_move.is_none() {
                 depth -= 1;
             }
 
