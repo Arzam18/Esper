@@ -20,9 +20,12 @@ Openings: --openings FILE (one FEN per line), or a set generated from short
 random playouts of the base engine, kept when the base engine's own eval
 is close to level. --save-openings writes the set so later runs reuse it.
 
-Each engine runs with one thread, a 16 MB hash and and
-never ponders. Clocks are kept by this script: an engine that exceeds its
-time loses.
+Each engine runs with one thread and a 16 MB hash. Clocks are kept by this
+script: an engine that exceeds its time loses.
+
+Engines do not ponder unless --ponder is given. Then both think on the
+opponent's time about the reply they expect, and get `ponderhit` if it comes.
+A game then keeps two cores busy instead of one: halve --concurrency.
 
 A progress line is printed every --report seconds (default 30): games played,
 score, Elo estimate with its 95% interval, the LLR and how far it has moved
@@ -37,7 +40,9 @@ import argparse
 import json
 import math
 import os
+import queue
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -47,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 import chess
 import chess.engine
 
-# Ponder is left to python-chess, which manages it (and never ponders here).
+# Ponder is set by whichever Player class runs the engine.
 BASE_OPTIONS = {"Threads": 1, "Hash": 16}
 
 
@@ -163,6 +168,156 @@ class Player:
         except Exception:
             pass
 
+    def new_game(self):
+        self.engine.protocol.send_line("ucinewgame")
+
+    def play(self, board, clocks, inc_s, nodes=None):
+        """The engine's move, and its score (None if it gave none)."""
+        if nodes:
+            limit = chess.engine.Limit(nodes=nodes)
+        else:
+            limit = chess.engine.Limit(white_clock=clocks[chess.WHITE], black_clock=clocks[chess.BLACK],
+                                       white_inc=inc_s, black_inc=inc_s)
+        res = self.engine.play(board, limit, info=chess.engine.INFO_SCORE)
+        return res.move, res.info.get("score")
+
+    def ponder(self, board, clocks, inc_s):
+        """Called after the engine's move is on the board: it does not ponder."""
+
+
+class PonderPlayer(Player):
+    """An engine that thinks on the opponent's time.
+
+    It talks UCI itself: python-chess before 1.0 never sends `ponderhit` (it
+    stops the ponder search and starts again even when the guess was right),
+    and later ones only do under conditions of their own.
+    """
+    # How long past its clock an engine may be silent before it counts as hung.
+    PATIENCE = 10.0
+
+    def __init__(self, path, options):
+        super().__init__(path, options)
+        self.guess = None       # the engine's expected reply to its last move
+        self.pondering = None   # the position it is pondering, as sent
+        self.guesses = self.hits = 0
+
+    def start(self):
+        self.guess = self.pondering = None
+        self.lines = lines = queue.Queue()
+        self.engine = engine = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                text=True, bufsize=1)
+        ENGINES.add(engine)
+
+        def read():
+            for line in engine.stdout:
+                lines.put(line.strip())
+            lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        self.send("uci")
+        known = set()
+        for line in self.until("uciok"):
+            if line.startswith("option name "):
+                known.add(line[len("option name "):].split(" type ")[0].lower())
+        for name, value in {**self.options, "Ponder": True}.items():
+            if name.lower() not in known:
+                raise chess.engine.EngineError(f"{self.path} has no option {name}")
+            self.send(f"setoption name {name} value {str(value).lower() if isinstance(value, bool) else value}")
+        self.send("isready")
+        self.until("readyok")
+
+    def quit(self):
+        try:
+            self.send("quit")
+            self.engine.wait(5)
+        except Exception:
+            self.engine.kill()
+        ENGINES.discard(self.engine)
+
+    def send(self, line):
+        try:
+            self.engine.stdin.write(line + "\n")
+            self.engine.stdin.flush()
+        except (OSError, ValueError) as e:
+            raise chess.engine.EngineTerminatedError(f"engine gone: {e}")
+
+    def until(self, word, patience=PATIENCE):
+        """The engine's lines up to the one starting with `word`, that included."""
+        out, deadline = [], time.monotonic() + patience
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise chess.engine.EngineError(f"no {word} from the engine")
+            if line is None:
+                self.lines.put(None)
+                raise chess.engine.EngineTerminatedError("engine process died")
+            out.append(line)
+            if line.split(" ", 1)[0] == word:
+                return out
+
+    def stop_pondering(self):
+        if self.pondering is not None:
+            self.pondering = None
+            self.send("stop")
+            self.until("bestmove")
+
+    def new_game(self):
+        self.stop_pondering()
+        self.guess = None
+        self.send("ucinewgame")
+        self.send("isready")
+        self.until("readyok")
+
+    @staticmethod
+    def position(board):
+        """The `position` command, with the moves played (for repetitions)."""
+        moves = " ".join(m.uci() for m in board.move_stack)
+        return f"position fen {board.root().fen()}" + (f" moves {moves}" if moves else "")
+
+    @staticmethod
+    def go(clocks, inc_s, ponder=False):
+        w, b = (max(1, int(clocks[c] * 1000)) for c in (chess.WHITE, chess.BLACK))
+        inc = int(inc_s * 1000)
+        return f"go {'ponder ' if ponder else ''}wtime {w} btime {b} winc {inc} binc {inc}"
+
+    def play(self, board, clocks, inc_s, nodes=None):
+        position = self.position(board)
+        if self.pondering == position:
+            self.pondering = None
+            self.hits += 1
+            self.send("ponderhit")
+        else:
+            self.stop_pondering()
+            self.send(position)
+            self.send(self.go(clocks, inc_s))
+        lines = self.until("bestmove", clocks[board.turn] + self.PATIENCE)
+        score = None
+        for line in lines:
+            t = line.split()
+            if t[0] == "info" and "score" in t and "string" not in t:
+                kind, value = t[t.index("score") + 1:][:2]
+                score = chess.engine.Cp(int(value)) if kind == "cp" else chess.engine.Mate(int(value))
+        t = lines[-1].split()
+        try:
+            move = chess.Move.from_uci(t[1])
+            self.guess = chess.Move.from_uci(t[3]) if len(t) > 3 and t[2] == "ponder" else None
+        except (IndexError, ValueError):
+            raise chess.engine.EngineError(f"cannot read {lines[-1]!r}")
+        return move, None if score is None else chess.engine.PovScore(score, board.turn)
+
+    def ponder(self, board, clocks, inc_s):
+        """Start on the expected reply to the move just made (on `board`)."""
+        if self.guess is None or self.guess not in board.legal_moves:
+            return
+        after = board.copy()
+        after.push(self.guess)
+        if after.is_game_over():
+            return
+        self.guesses += 1
+        self.pondering = self.position(after)
+        self.send(self.pondering)
+        self.send(self.go(clocks, inc_s, ponder=True))
+
 
 def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess960=False):
     """Returns (result for white: 1, 0.5 or 0; reason).
@@ -175,7 +330,7 @@ def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess
     clocks = {chess.WHITE: base_s, chess.BLACK: base_s}
     players = {chess.WHITE: white, chess.BLACK: black}
     for p in players.values():
-        p.engine.protocol.send_line("ucinewgame")
+        p.new_game()
     big = {chess.WHITE: 0, chess.BLACK: 0}   # consecutive |eval| >= 1000 for side to move
     level = 0                                  # consecutive near-zero evals
     while True:
@@ -185,14 +340,9 @@ def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess
         if ply_of(board) >= max_plies:
             return 0.5, "max plies"
         side = board.turn
-        if nodes:
-            limit = chess.engine.Limit(nodes=nodes)
-        else:
-            limit = chess.engine.Limit(white_clock=clocks[chess.WHITE], black_clock=clocks[chess.BLACK],
-                                       white_inc=inc_s, black_inc=inc_s)
         t0 = time.monotonic()
         try:
-            res = players[side].engine.play(board, limit, info=chess.engine.INFO_SCORE)
+            move, score = players[side].play(board, clocks, inc_s, nodes)
         except (chess.engine.EngineError, chess.engine.EngineTerminatedError) as e:
             players[side].restart()
             return (0.0 if side == chess.WHITE else 1.0), f"engine error: {e}"
@@ -201,11 +351,10 @@ def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess
         if clocks[side] < 0 and not nodes:
             return (0.0 if side == chess.WHITE else 1.0), "time forfeit"
         clocks[side] += inc_s
-        if res.move is None or res.move not in board.legal_moves:
-            return (0.0 if side == chess.WHITE else 1.0), f"illegal move {res.move}"
+        if move is None or move not in board.legal_moves:
+            return (0.0 if side == chess.WHITE else 1.0), f"illegal move {move}"
 
         # Adjudication: both sides agree the game is decided, or long dead draw.
-        score = res.info.get("score")
         if score is not None:
             cp = score.pov(side).score(mate_score=100000)
             big[side] = big[side] + 1 if abs(cp) >= 1000 else 0
@@ -215,7 +364,12 @@ def play_game(fen, white, black, base_s, inc_s, max_plies=400, nodes=None, chess
             level = level + 1 if abs(cp) <= 10 and ply_of(board) >= 80 else 0
             if level >= 10:
                 return 0.5, "adjudicated draw"
-        board.push(res.move)
+        board.push(move)
+        try:
+            players[side].ponder(board, clocks, inc_s)
+        except (chess.engine.EngineError, chess.engine.EngineTerminatedError) as e:
+            players[side].restart()
+            return (0.0 if side == chess.WHITE else 1.0), f"engine error: {e}"
 
 
 # ---------------------------------------------------------------------- main
@@ -226,6 +380,8 @@ def main():
     ap.add_argument("--base", required=True, help="reference engine")
     ap.add_argument("--tc", default="8+0.08", help="base+increment in seconds (default 8+0.08)")
     ap.add_argument("--nodes", type=int, help="search this many nodes per move instead of using a clock")
+    ap.add_argument("--ponder", action="store_true",
+                    help="both engines think on the opponent's time (a game then takes two cores per thread)")
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--elo0", type=float, default=0.0)
     ap.add_argument("--elo1", type=float, default=5.0)
@@ -245,6 +401,10 @@ def main():
     args = ap.parse_args()
     # A relative path with forward slashes does not start on Windows.
     args.new, args.base = (os.path.abspath(e) if os.path.exists(e) else e for e in (args.new, args.base))
+
+    if args.ponder and args.nodes:
+        ap.error("--ponder needs a clock: it cannot be used with --nodes")
+    make_player = PonderPlayer if args.ponder else Player
 
     base_s, inc_s = (float(x) for x in args.tc.split("+"))
 
@@ -279,6 +439,13 @@ def main():
     signature = {"new": os.path.abspath(args.new), "base": os.path.abspath(args.base), "tc": args.tc, "nodes": args.nodes,
                  "elo0": args.elo0, "elo1": args.elo1, "new_opts": new_opts, "base_opts": base_opts,
                  "openings": len(openings), "seed": args.seed}
+    if args.ponder:  # only then, so that older state files still match
+        signature["ponder"] = True
+    cores = 2 * args.concurrency * max(int(o["Threads"]) for o in (new_opts, base_opts))
+    if args.ponder and cores > (os.cpu_count() or cores):
+        print(f"WARNING: pondering, these games want {cores} cores and there are {os.cpu_count()}: "
+              "lower --concurrency", file=sys.stderr)
+    guesses = {"new": [0, 0], "base": [0, 0]}  # ponder hits and guesses
     if args.state and os.path.exists(args.state):
         with open(args.state) as f:
             saved = json.load(f)
@@ -330,12 +497,12 @@ def main():
             with lock:
                 print(status(), flush=True)
 
-    print(f"new {args.new}\nbase {args.base}\n{f"nodes {args.nodes}" if args.nodes else f"tc {args.tc}"}, {len(openings)} openings, "
+    print(f"new {args.new}\nbase {args.base}\n{f"nodes {args.nodes}" if args.nodes else f"tc {args.tc}"}{", pondering" if args.ponder else ""}, {len(openings)} openings, "
           f"SPRT elo0={args.elo0} elo1={args.elo1} alpha={args.alpha} beta={args.beta} "
           f"bounds [{lower:.2f}, {upper:.2f}]", flush=True)
 
     def worker():
-        new, base = Player(args.new, new_opts), Player(args.base, base_opts)
+        new, base = make_player(args.new, new_opts), make_player(args.base, base_opts)
         new.start()
         base.start()
         try:
@@ -379,6 +546,11 @@ def main():
         finally:
             new.quit()
             base.quit()
+            if args.ponder:
+                with lock:
+                    for name, p in (("new", new), ("base", base)):
+                        guesses[name][0] += p.hits
+                        guesses[name][1] += p.guesses
 
     if args.report > 0:
         threading.Thread(target=reporter, daemon=True).start()
@@ -398,6 +570,8 @@ def main():
           f"elo {elo:+.1f} +/- {err:.1f}  LLR {llr(penta, args.elo0, args.elo1):+.2f}")
     print("result: " + (verdict[0] or "inconclusive (game limit reached)"))
     print("terminations: " + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])))
+    if args.ponder:
+        print("ponder hits: " + ", ".join(f"{n} {h} of {g} ({100 * h / max(g, 1):.0f}%)" for n, (h, g) in guesses.items()))
     forfeits = sum(v for k, v in reasons.items() if k.startswith("time forfeit"))
     if forfeits:
         print(f"WARNING: {forfeits} games lost on time", file=sys.stderr)
@@ -429,7 +603,7 @@ def run():
         # Engines that were not told to quit (an interrupt, an error) go too.
         for engine in list(ENGINES):
             try:
-                engine.protocol.transport.kill()
+                (engine if isinstance(engine, subprocess.Popen) else engine.protocol.transport).kill()
             except Exception:
                 pass
         sys.stdout.flush()

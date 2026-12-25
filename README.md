@@ -814,6 +814,9 @@ better or worse:
 python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurrency 4 --elo0 0 --elo1 5
 ```
 
+With `--ponder` both engines think on the opponent's time, as on lichess. A game
+then keeps two cores busy, so halve `--concurrency`.
+
 `tools/fleet.py` plays the same kind of match on several machines at once. A
 hub runs all the time on a machine the others can reach (a VPS); each machine
 that plays runs a worker, which connects out to the hub, so machines behind a
