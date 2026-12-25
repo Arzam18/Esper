@@ -212,10 +212,12 @@ pub fn probe_root(pos: &Position, cfg: &TbConfig) -> Option<RootResult> {
     let wdl = (r & 0xF) as i32 - 2;
     // Checkmate / stalemate come back without a move and simply find no match.
     let mv = decode(r)?;
+    let keep_rank = |v: i32| if cfg.rule50 { v } else { v.signum() };
+    let target = keep_rank(wdl);
     let keeping = results
         .iter()
         .take_while(|&&x| x != RESULT_FAILED)
-        .filter(|&&x| (x & 0xF) as i32 - 2 == wdl)
+        .filter(|&&x| keep_rank((x & 0xF) as i32 - 2) == target)
         .filter_map(|&x| decode(x))
         .collect();
     Some(RootResult { mv, wdl, dtz: r >> 20, keeping })

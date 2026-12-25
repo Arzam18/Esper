@@ -97,16 +97,25 @@ const WARMUP_BATCHES: usize = 1000;
 
 /// True linear warmup over the first `warmup_batches` of superbatch 1,
 /// delegating to `inner` afterwards. (bullet's `lr::Warmup` is hyperbolic.)
+/// With `batches_per_superbatch` not 0 the warmup counts batches from the
+/// start of the run and so may be longer than a superbatch (`schedule=wsd`,
+/// or a `batch=` that leaves fewer than `WARMUP_BATCHES` in a superbatch);
+/// with 0 it ends with superbatch 1 whatever its length, as it always has.
 #[derive(Clone, Debug)]
 pub struct LinearWarmup<LR: lr::LrScheduler> {
     pub inner: LR,
     pub warmup_batches: usize,
+    pub batches_per_superbatch: usize,
 }
 
 impl<LR: lr::LrScheduler> lr::LrScheduler for LinearWarmup<LR> {
     fn lr(&self, batch: usize, superbatch: usize) -> f32 {
         let base = self.inner.lr(batch, superbatch);
-        if superbatch == 1 && batch < self.warmup_batches {
+        let (first, batch) = match self.batches_per_superbatch {
+            0 => (superbatch == 1, batch),
+            per => (true, superbatch.saturating_sub(1) * per + batch),
+        };
+        if first && batch < self.warmup_batches {
             base * ((batch + 1) as f32 / self.warmup_batches as f32)
         } else {
             base
@@ -116,6 +125,146 @@ impl<LR: lr::LrScheduler> lr::LrScheduler for LinearWarmup<LR> {
     fn colourful(&self) -> String {
         format!("{}, linear warmup {} batches", self.inner.colourful(), self.warmup_batches)
     }
+}
+
+/// Positions in a batch (`batch=`) and batches in a superbatch (`batches=`)
+/// when neither is given: 100 million positions a superbatch.
+const BATCH_SIZE: usize = 16_384;
+const BATCHES: usize = 6104;
+
+/// Batches in a superbatch when `batches=` is not given: as many as keep a
+/// superbatch about `BATCHES` x `BATCH_SIZE` positions with `batch` in each.
+fn default_batches(batch: usize) -> usize {
+    ((BATCHES * BATCH_SIZE) as f64 / batch.max(1) as f64).round().max(1.0) as usize
+}
+
+/// `schedule=wsd` without `warmup=` or `decay=`: these shares of the run, as
+/// in Stockfish's recipe (one-cycle-warmup-pct, wsd-decay-pct).
+const WSD_WARMUP_SHARE: f64 = 0.05;
+const WSD_DECAY_SHARE: f64 = 0.45;
+
+/// The learning rate after any warmup, by superbatch.
+#[derive(Clone, Debug)]
+pub enum Curve {
+    /// `schedule=cosine` (the default): from `lr=` at superbatch 1 along a
+    /// cosine to `lr-end=` at the last superbatch.
+    Cosine(lr::CosineDecayLR),
+    /// `schedule=wsd`, the stable and decay parts: `lr` until `decay`
+    /// superbatches are left, then along a cosine to `end`, which the last
+    /// superbatch has. The warmup before them is `LinearWarmup`'s.
+    Wsd { lr: f32, end: f32, decay: usize, superbatches: usize },
+}
+
+impl lr::LrScheduler for Curve {
+    fn lr(&self, batch: usize, superbatch: usize) -> f32 {
+        match self {
+            Curve::Cosine(c) => c.lr(batch, superbatch),
+            &Curve::Wsd { lr, end, decay, superbatches } => {
+                let stable = superbatches - decay;
+                if superbatch <= stable {
+                    lr
+                } else if superbatch >= superbatches {
+                    end
+                } else {
+                    let t = (superbatch - stable) as f32 / decay as f32;
+                    end + (lr - end) * 0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+                }
+            }
+        }
+    }
+
+    fn colourful(&self) -> String {
+        match self {
+            Curve::Cosine(c) => c.colourful(),
+            Curve::Wsd { lr, end, decay, superbatches } => format!(
+                "{lr} to superbatch {}, then cosine decay to {end} at superbatch {superbatches}",
+                superbatches - decay
+            ),
+        }
+    }
+}
+
+/// The learning rate of a run of `superbatches` superbatches of `batches`
+/// batches, from `lr=`, `lr-end=` (or its older name `final-lr=`), `schedule=`,
+/// `warmup=` and `decay=`. `adam_warmup` is for the networks that warm up over
+/// `WARMUP_BATCHES` at the start whatever the schedule; `spans` lets that
+/// warmup run past superbatch 1 (see `LinearWarmup`).
+fn lr_schedule(
+    kv: &HashMap<String, String>,
+    superbatches: usize,
+    batches: usize,
+    adam_warmup: bool,
+    spans: bool,
+) -> Result<LinearWarmup<Curve>, String> {
+    let initial_lr: f32 = get(kv, "lr", 0.001)?;
+    if kv.contains_key("lr-end") && kv.contains_key("final-lr") {
+        return Err("lr-end= and final-lr= are the same option: give one".into());
+    }
+    let end_key = if kv.contains_key("final-lr") { "final-lr" } else { "lr-end" };
+    let final_lr: f32 = get(kv, end_key, initial_lr * 0.3f32.powi(5))?;
+    if !(initial_lr.is_finite() && initial_lr >= 0.0 && final_lr.is_finite() && final_lr >= 0.0) {
+        return Err(format!("lr={initial_lr} and {end_key}={final_lr} must be numbers, not negative"));
+    }
+    let adam = if adam_warmup { WARMUP_BATCHES } else { 0 };
+    match kv.get("schedule").map(String::as_str) {
+        None | Some("cosine") => {
+            if let Some(k) = ["warmup", "decay"].into_iter().find(|k| kv.contains_key(*k)) {
+                return Err(format!("{k}= is for schedule=wsd"));
+            }
+            Ok(LinearWarmup {
+                inner: Curve::Cosine(lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches }),
+                warmup_batches: adam,
+                batches_per_superbatch: if spans { batches } else { 0 },
+            })
+        }
+        Some("wsd") => {
+            let share = |s: f64| (s * superbatches as f64).round() as usize;
+            let warmup: usize = get(kv, "warmup", share(WSD_WARMUP_SHARE))?;
+            let decay: usize = get(kv, "decay", share(WSD_DECAY_SHARE))?;
+            if warmup.saturating_add(decay) > superbatches {
+                return Err(format!("warmup={warmup} and decay={decay} are more than superbatches={superbatches}"));
+            }
+            Ok(LinearWarmup {
+                inner: Curve::Wsd { lr: initial_lr, end: final_lr, decay, superbatches },
+                warmup_batches: warmup.saturating_mul(batches).max(adam),
+                batches_per_superbatch: batches,
+            })
+        }
+        Some(v) => Err(format!("unknown schedule={v}: cosine or wsd")),
+    }
+}
+
+/// `batch=` and `batches=`: positions in a batch and batches in a superbatch.
+fn batch_sizes(kv: &HashMap<String, String>) -> Result<(usize, usize), String> {
+    let batch: usize = get(kv, "batch", BATCH_SIZE)?;
+    if batch == 0 {
+        return Err("batch must be at least 1".into());
+    }
+    let batches: usize = get(kv, "batches", default_batches(batch))?;
+    if batches == 0 {
+        return Err("batches must be at least 1".into());
+    }
+    Ok((batch, batches))
+}
+
+/// `init=CHECKPOINT`: the checkpoint whose weights a new run starts from, as
+/// against `resume=`, which carries on the checkpoint's own run.
+fn init(kv: &HashMap<String, String>, start: usize) -> Result<Option<String>, String> {
+    let Some(ckpt) = kv.get("init") else { return Ok(None) };
+    if kv.contains_key("resume") {
+        return Err("init= starts a new run from a checkpoint's weights and resume= continues a run: give one".into());
+    }
+    if start != 1 {
+        return Err(format!(
+            "init= starts a new run at superbatch 1, not start={start}; to carry on a run begun with init=, \
+             use resume= with one of its own checkpoints"
+        ));
+    }
+    let weights = format!("{ckpt}/optimiser_state/weights.bin");
+    if !std::path::Path::new(&weights).is_file() {
+        return Err(format!("init={ckpt}: no {weights}"));
+    }
+    Ok(Some(ckpt.clone()))
 }
 
 /// Layer 2's input count.
@@ -476,8 +625,18 @@ fn main() {
 const USAGE: &str = "usage:
   esper-trainer convert out=FILE IN...          datagen text or train.py .packed -> bulletformat
   esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
-                      [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N] [stop=N]
+                      [lr=0.001] [lr-end=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N] [stop=N]
+                      [batch=16384]  (positions in a batch; without batches=, a superbatch stays
+                      about 6104 x 16384 positions, so batch=131072 means batches=763)
+                      [schedule=cosine|wsd] [warmup=N] [decay=N]  (cosine: from lr at superbatch 1 to
+                      lr-end at the last; wsd: a linear warmup over the first warmup= superbatches,
+                      5% of them if not given, then lr, then a cosine to lr-end over the last decay=,
+                      45% if not given. final-lr= is the older name of lr-end=)
+                      [init=CHECKPOINT]  (a new run, from superbatch 1 with its own schedule, that
+                      starts from the checkpoint's weights and not its optimiser state; resume=
+                      continues the checkpoint's own run and loads both)
                       [loss=sf]  (arch=threats with binpack=: Stockfish's loss, not squared error)
+                      [filter=sf]  (binpack=: Stockfish's choice of positions on top of Esper's)
                       [qat=1]  (train with the engine's rounding simulated; best for the
                       last superbatches, resumed from a checkpoint trained without it)
   esper-trainer train binpack=FILE_OR_DIR[,...] [buffer-mb=4096] [units-per-cp=2.7] ...
@@ -685,13 +844,12 @@ fn train(args: &[String]) -> Result<(), String> {
     }
     let out: String = get(&kv, "out", "checkpoints".to_string())?;
     let superbatches: usize = get(&kv, "superbatches", 400)?;
-    let batches: usize = get(&kv, "batches", 6104)?;
+    let (batch, batches) = batch_sizes(&kv)?;
     let (small, hl) = arch(&kv)?;
     let qat = qat(&kv, small)?;
     let dual = dual(&kv)?;
     let layout = layout(&kv)?;
-    let initial_lr: f32 = get(&kv, "lr", 0.001)?;
-    let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
+    let lr_scheduler = lr_schedule(&kv, superbatches, batches, dual && !small, kv.contains_key("batch"))?;
     let wdl: f32 = get(&kv, "wdl", 0.75)?;
     let loss = match kv.get("loss").map(String::as_str) {
         None | Some("squared") => threat_net::Loss::Squared,
@@ -709,21 +867,26 @@ fn train(args: &[String]) -> Result<(), String> {
     if hl % 64 != 0 {
         return Err("hidden must be a multiple of 64".into());
     }
+    let init = init(&kv, start)?;
+    if ["batch", "schedule", "lr-end", "init"].iter().any(|k| kv.contains_key(*k)) {
+        use lr::LrScheduler;
+        println!("Learning rate          : {}", lr_scheduler.colourful());
+        if let Some(ckpt) = &init {
+            println!("Starting weights       : {ckpt} (weights only: a new run)");
+        }
+    }
 
     let schedule = TrainingSchedule {
         net_id: "esper".to_string(),
         eval_scale: SCALE as f32 * units_per_cp,
         steps: TrainingSteps {
-            batch_size: 16_384,
+            batch_size: batch,
             batches_per_superbatch: batches,
             start_superbatch: start,
             end_superbatch: stop,
         },
         wdl_scheduler: wdl::ConstantWDL { value: wdl },
-        lr_scheduler: LinearWarmup {
-            inner: lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches },
-            warmup_batches: if dual && !small { WARMUP_BATCHES } else { 0 },
-        },
+        lr_scheduler: lr_scheduler.clone(),
         save_rate,
     };
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 32 };
@@ -737,15 +900,15 @@ fn train(args: &[String]) -> Result<(), String> {
                     layout,
                     out: out.clone(),
                     resume: kv.get("resume").cloned(),
+                    init: init.clone(),
                     start,
                     stop,
                     qat,
                     dual,
                     extras: extras(&kv)?,
-                    superbatches,
+                    batch,
                     batches,
-                    lr: initial_lr,
-                    final_lr,
+                    lr_schedule: lr_scheduler.clone(),
                     wdl,
                     eval_scale: SCALE as f32 * units_per_cp,
                     loss,
@@ -758,11 +921,19 @@ fn train(args: &[String]) -> Result<(), String> {
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
                 }
+                if let Some(ckpt) = &init {
+                    let weights = format!("{ckpt}/optimiser_state/weights.bin");
+                    trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{ckpt}: {e:?}"))?;
+                }
                 trainer.run(&schedule, &settings, &loader);
             } else {
                 let mut trainer = make_trainer!(hl, layout, qat, dual);
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
+                }
+                if let Some(ckpt) = &init {
+                    let weights = format!("{ckpt}/optimiser_state/weights.bin");
+                    trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{ckpt}: {e:?}"))?;
                 }
                 trainer.run(&schedule, &settings, &loader);
             }
@@ -774,7 +945,15 @@ fn train(args: &[String]) -> Result<(), String> {
     } else {
         println!("{} binpack file(s), the first {}", binpacks.len(), binpacks[0]);
         let paths: Vec<&str> = binpacks.iter().map(String::as_str).collect();
-        run!(binpack::BinpackLoader::new(&paths, buffer_mb, threads, keep_binpack_entry, skip_bytes));
+        let filter: fn(&TrainingDataEntry) -> bool = match kv.get("filter").map(String::as_str) {
+            None | Some("esper") => keep_binpack_entry,
+            Some("sf") => {
+                sf_prepare(&paths);
+                keep_sf
+            }
+            Some(v) => return Err(format!("unknown filter={v}: esper or sf")),
+        };
+        run!(binpack::BinpackLoader::new(&paths, buffer_mb, threads, filter, skip_bytes));
     }
     Ok(())
 }
@@ -796,6 +975,162 @@ fn keep_binpack_entry(entry: &TrainingDataEntry) -> bool {
         && entry.score.unsigned_abs() <= 10_000
         && entry.mv.mtype() == MoveType::Normal
         && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
+}
+
+/// `filter=sf`: the positions Stockfish's trainer (nnue-pytorch, data_loader/cpp/
+/// training_data_loader.cpp at xu-shawn 5bc6f29, with the settings of its threats recipe)
+/// would train on, among those `keep_binpack_entry` keeps. It drops zero scores that stand
+/// in for a missing one, plies up to 18, positions whose game result the score makes
+/// unlikely, 70% of the positions scored 1000 or more, most positions before ply 32, and
+/// then thins by piece count towards a set distribution. Its `random-fen-skipping` (three
+/// of four positions, whatever they are) is left out: Esper reads the data once. The
+/// piece-count step uses a table made once from the start of the data, where nnue-pytorch
+/// adapts a running one.
+const SF_VALUE_NONE: i32 = 32002;
+const SF_EARLY_PLY: u16 = 18;
+const SF_SOFT_EARLY_PLY: u16 = 32;
+const SF_PLY_POINTS: [(f64, f64); 5] = [(0.0, 0.025), (22.0, 0.05), (25.5, 0.20), (29.5, 0.80), (32.0, 1.0)];
+const SF_PIECE_COUNT_Y: [f64; 5] = [-0.20, 0.45, 1.0, 0.95, 0.75];
+const SF_MAX_PIECE_COUNT_SKIP: f64 = 0.975;
+const SF_DECIDED_SCORE: i32 = 1000;
+const SF_DECIDED_ACCEPT: f64 = 0.3;
+
+/// Share of the positions with each piece count that `keep_sf` keeps.
+static SF_PIECE_COUNT_ACCEPT: std::sync::OnceLock<[f64; 33]> = std::sync::OnceLock::new();
+
+thread_local! {
+    static SF_RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new().build_hasher().finish() | 1
+    });
+    /// Ply of the entry before this one and the last score that was not missing.
+    static SF_LAST: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((-1, SF_VALUE_NONE)) };
+}
+
+/// Uniform in [0, 1), xorshift64*.
+fn sf_rand() -> f64 {
+    let mut x = SF_RNG.get();
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    SF_RNG.set(x);
+    (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The wanted relative number of positions with `pieces` on the board: a cubic Hermite
+/// spline through `SF_PIECE_COUNT_Y` at 0, 8, 16, 24 and 32 pieces.
+fn sf_piece_count_weight(pieces: usize) -> f64 {
+    let y = SF_PIECE_COUNT_Y;
+    if pieces == 0 {
+        return y[0].max(0.0);
+    }
+    if pieces >= 32 {
+        return y[4];
+    }
+    let i = (pieces / 8).min(3);
+    let t = (pieces - i * 8) as f64 / 8.0;
+    let slope = |k: usize| match k {
+        0 => y[1] - y[0],
+        4 => y[4] - y[3],
+        _ => (y[k + 1] - y[k - 1]) / 2.0,
+    };
+    let (t2, t3) = (t * t, t * t * t);
+    let v = (2.0 * t3 - 3.0 * t2 + 1.0) * y[i]
+        + (t3 - 2.0 * t2 + t) * slope(i)
+        + (-2.0 * t3 + 3.0 * t2) * y[i + 1]
+        + (t3 - t2) * slope(i + 1);
+    v.max(0.0)
+}
+
+/// Probability of the game's result given the score and ply, by nnue-pytorch's win-rate
+/// model (Stockfish's, with the spread widened by half).
+fn sf_result_prob(score: i32, ply: u16, result: i32) -> f64 {
+    let m = ply.min(240) as f64 / 64.0;
+    let a = ((-3.68389304 * m + 30.07065921) * m - 60.52878723) * m + 149.53378557;
+    let b = (((-2.0181857 * m + 15.85685038) * m - 29.83452023) * m + 47.59078827) * 1.5;
+    let x = (100.0 * score as f64 / 208.0).clamp(-2000.0, 2000.0);
+    let w = 1.0 / (1.0 + ((a - x) / b).exp());
+    let l = 1.0 / (1.0 + ((a + x) / b).exp());
+    match result {
+        r if r > 0 => w,
+        r if r < 0 => l,
+        _ => 1.0 - w - l,
+    }
+}
+
+fn sf_ply_accept(ply: u16) -> f64 {
+    let x = ply as f64;
+    for w in SF_PLY_POINTS.windows(2) {
+        if x <= w[1].0 {
+            return w[0].1 + (x - w[0].0) / (w[1].0 - w[0].0) * (w[1].1 - w[0].1);
+        }
+    }
+    1.0
+}
+
+/// Every step of `keep_sf` but the piece-count one.
+fn keep_sf_before_piece_count(entry: &TrainingDataEntry) -> bool {
+    let (ply, score, result) = (entry.ply, entry.score as i32, entry.result as i32);
+    let (last_ply, last_score) = SF_LAST.get();
+    if score == SF_VALUE_NONE {
+        SF_LAST.set((ply as i32, last_score));
+        return false;
+    }
+    // A zero in a decided game right after a large score is a missing score.
+    if ply as i32 > last_ply && last_score != SF_VALUE_NONE && last_score.abs() > 100 && result != 0 && score == 0 {
+        SF_LAST.set((ply as i32, last_score));
+        return false;
+    }
+    SF_LAST.set((ply as i32, score));
+    ply > SF_EARLY_PLY
+        && keep_binpack_entry(entry)
+        && sf_rand() < sf_result_prob(score, ply, result)
+        && (score.abs() < SF_DECIDED_SCORE || sf_rand() < SF_DECIDED_ACCEPT)
+        && (ply >= SF_SOFT_EARLY_PLY || sf_rand() < sf_ply_accept(ply))
+}
+
+fn keep_sf(entry: &TrainingDataEntry) -> bool {
+    keep_sf_before_piece_count(entry) && {
+        let pieces = entry.pos.occupied().count() as usize;
+        pieces <= 32 && sf_rand() < SF_PIECE_COUNT_ACCEPT.get().expect("sf_prepare first")[pieces]
+    }
+}
+
+/// The share to keep of each piece count so that the kept positions follow
+/// `sf_piece_count_weight`, given how many of each there are. As in nnue-pytorch, the piece
+/// count with the most positions for its weight keeps 1 - `SF_MAX_PIECE_COUNT_SKIP` of
+/// them, and no count keeps more than all of its positions.
+fn sf_piece_count_accept(counts: &[u64; 33]) -> [f64; 33] {
+    let weights: [f64; 33] = std::array::from_fn(sf_piece_count_weight);
+    let (total, weight_total) = (counts.iter().sum::<u64>() as f64, weights.iter().sum::<f64>());
+    let ratio = |p: usize| (total * weights[p]) / (weight_total * counts[p] as f64);
+    let valid = |p: &usize| weights[*p] > 0.0 && counts[*p] > 0;
+    let least = (0..33).filter(valid).map(ratio).fold(f64::INFINITY, f64::min);
+    std::array::from_fn(|p| {
+        if valid(&p) && least.is_finite() { ((1.0 - SF_MAX_PIECE_COUNT_SKIP) / least * ratio(p)).min(1.0) } else { 0.0 }
+    })
+}
+
+/// Makes the piece-count table for `keep_sf` from the first positions of the data.
+fn sf_prepare(paths: &[&str]) {
+    use bullet_trainer::reader::DataReader;
+    const SAMPLE: usize = 20_000_000;
+    let loader = binpack::BinpackLoader::new(paths, 1024, 4, keep_sf_before_piece_count as fn(&TrainingDataEntry) -> bool, None);
+    let (mut counts, mut seen) = ([0u64; 33], 0usize);
+    loader.read_chunks(0, |chunk| {
+        for pos in chunk {
+            counts[(pos.occ().count_ones() as usize).min(32)] += 1;
+        }
+        seen += chunk.len();
+        seen >= SAMPLE
+    });
+    let accept = sf_piece_count_accept(&counts);
+    let kept: f64 = counts.iter().zip(&accept).map(|(&c, a)| c as f64 * a).sum();
+    println!("filter=sf: the piece-count step keeps {:.1}% of {seen} sampled positions", 100.0 * kept / seen.max(1) as f64);
+    for p in (2..=32).step_by(2) {
+        println!("  {p:2} pieces: {:5.2}% of the sample, keeps {:5.1}%", 100.0 * counts[p] as f64 / seen.max(1) as f64, 100.0 * accept[p]);
+    }
+    SF_PIECE_COUNT_ACCEPT.set(accept).ok();
 }
 
 fn pack(args: &[String]) -> Result<(), String> {
@@ -1000,4 +1335,171 @@ fn sample(args: &[String]) -> Result<(), String> {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bullet::trainer::schedule::lr::LrScheduler;
+
+    fn kv(args: &[&str]) -> HashMap<String, String> {
+        parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).0
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-6 * b.abs().max(1e-6)
+    }
+
+    #[test]
+    fn batches_keep_the_superbatch_size() {
+        assert_eq!(batch_sizes(&kv(&[])).unwrap(), (16_384, 6104));
+        assert_eq!(batch_sizes(&kv(&["batch=16384"])).unwrap(), (16_384, 6104));
+        assert_eq!(batch_sizes(&kv(&["batch=131072"])).unwrap(), (131_072, 763));
+        assert_eq!(batch_sizes(&kv(&["batch=65536"])).unwrap(), (65_536, 1526));
+        assert_eq!(batch_sizes(&kv(&["batch=32768"])).unwrap(), (32_768, 3052));
+        // Not a divisor: the nearest number of batches.
+        assert_eq!(batch_sizes(&kv(&["batch=100000"])).unwrap(), (100_000, 1000));
+        assert_eq!(batch_sizes(&kv(&["batch=1000000000"])).unwrap(), (1_000_000_000, 1));
+        // batches= is taken as given.
+        assert_eq!(batch_sizes(&kv(&["batch=131072", "batches=20"])).unwrap(), (131_072, 20));
+        assert_eq!(batch_sizes(&kv(&["batches=20"])).unwrap(), (16_384, 20));
+        assert!(batch_sizes(&kv(&["batch=0"])).is_err());
+        assert!(batch_sizes(&kv(&["batches=0"])).is_err());
+        assert!(batch_sizes(&kv(&["batch=64k"])).is_err());
+        assert!(batch_sizes(&kv(&["batch=-1"])).is_err());
+    }
+
+    /// With none of the new options the learning rate is what it was: bullet's
+    /// cosine from 0.001 to 0.001 * 0.3^5 under the warmup of superbatch 1.
+    #[test]
+    fn default_schedule_is_the_earlier_one() {
+        let new = lr_schedule(&kv(&[]), 850, 6104, true, false).unwrap();
+        let cosine = lr::CosineDecayLR { initial_lr: 0.001, final_lr: 0.001 * 0.3f32.powi(5), final_superbatch: 850 };
+        let old = |batch: usize, superbatch: usize| {
+            let base = cosine.lr(batch, superbatch);
+            if superbatch == 1 && batch < WARMUP_BATCHES { base * ((batch + 1) as f32 / WARMUP_BATCHES as f32) } else { base }
+        };
+        for superbatch in [1, 2, 3, 100, 425, 849, 850] {
+            for batch in [0, 1, 499, 999, 1000, 6103] {
+                assert_eq!(new.lr(batch, superbatch).to_bits(), old(batch, superbatch).to_bits(), "{batch} {superbatch}");
+            }
+        }
+        assert!(close(new.lr(0, 1), 0.001 / 1000.0));
+        assert_eq!(new.lr(999, 1), 0.001);
+        assert!(close(new.lr(0, 850), 2.43e-6));
+        // Short superbatches without batch=: the warmup still ends with superbatch 1.
+        let short = lr_schedule(&kv(&[]), 10, 20, true, false).unwrap();
+        assert!(close(short.lr(19, 1), 0.001 * 20.0 / 1000.0));
+        assert_eq!(short.lr(0, 2), short.inner.lr(0, 2));
+        assert!(short.lr(0, 2) > 0.0009);
+        // The networks without the warmup.
+        assert_eq!(lr_schedule(&kv(&[]), 400, 6104, false, false).unwrap().lr(0, 1), 0.001);
+    }
+
+    #[test]
+    fn lr_and_its_end() {
+        let s = lr_schedule(&kv(&["lr=0.0004", "lr-end=0.0000004"]), 100, 6104, false, false).unwrap();
+        assert_eq!(s.lr(0, 1), 0.0004);
+        assert!(close(s.lr(0, 100), 0.0000004));
+        // Half way along a cosine over superbatches 1 to 99 + 1.
+        let half = lr_schedule(&kv(&["lr=0.0004", "lr-end=0"]), 101, 6104, false, false).unwrap();
+        assert!(close(half.lr(0, 51), 0.0002));
+        // The older name, and the default end.
+        let old = lr_schedule(&kv(&["lr=0.0001", "final-lr=0.00000243"]), 100, 6104, false, false).unwrap();
+        assert!(close(old.lr(0, 100), 0.00000243));
+        let default_end = lr_schedule(&kv(&["lr=0.0004"]), 100, 6104, false, false).unwrap();
+        assert!(close(default_end.lr(0, 100), 0.0004 * 0.00243));
+    }
+
+    #[test]
+    fn warmup_stable_decay() {
+        let args = ["schedule=wsd", "lr=0.0004", "lr-end=0.0000004", "warmup=5", "decay=40"];
+        let s = lr_schedule(&kv(&args), 100, 763, true, true).unwrap();
+        // Warmup: linear by batch over 5 * 763 batches.
+        assert!(close(s.lr(0, 1), 0.0004 / 3815.0));
+        assert!(close(s.lr(0, 2), 0.0004 * 764.0 / 3815.0));
+        assert!(close(s.lr(381, 3), 0.0004 * 1908.0 / 3815.0));
+        assert!(close(s.lr(762, 5), 0.0004));
+        // Stable: superbatches 6 to 60.
+        for superbatch in [6, 30, 60] {
+            assert_eq!(s.lr(0, superbatch), 0.0004);
+            assert_eq!(s.lr(762, superbatch), 0.0004);
+        }
+        // Decay: a cosine over superbatches 61 to 100, half way at 80.
+        assert!(s.lr(0, 61) < 0.0004 && s.lr(0, 61) > 0.00039);
+        assert!(close(s.lr(0, 80), (0.0004 + 0.0000004) / 2.0));
+        assert!(close(s.lr(0, 70), 0.0000004 + 0.0003996 * 0.5 * (1.0 + (std::f32::consts::PI * 0.25).cos())));
+        assert!(close(s.lr(0, 100), 0.0000004));
+        for superbatch in 60..100 {
+            assert!(s.lr(0, superbatch + 1) < s.lr(0, superbatch), "{superbatch}");
+        }
+        // Defaults: 5% warmup and 45% decay of 850 are 43 (42.5 rounded) and 383 (382.5).
+        let d = lr_schedule(&kv(&["schedule=wsd"]), 850, 6104, true, false).unwrap();
+        assert_eq!(d.warmup_batches, 43 * 6104);
+        assert!(close(d.lr(6103, 43), 0.001));
+        assert_eq!(d.lr(0, 467), 0.001);
+        assert!(d.lr(0, 468) < 0.001);
+        assert!(close(d.lr(0, 850), 2.43e-6));
+        // No warmup asked for: the 1000 batches of the networks that need them, and
+        // across superbatches when one is shorter than that.
+        let none = lr_schedule(&kv(&["schedule=wsd", "warmup=0", "decay=0"]), 10, 763, true, true).unwrap();
+        assert!(close(none.lr(0, 1), 0.001 / 1000.0));
+        assert!(close(none.lr(0, 2), 0.001 * 764.0 / 1000.0));
+        assert_eq!(none.lr(236, 2), 0.001);
+        assert_eq!(none.lr(0, 10), 0.001);
+        let plain = lr_schedule(&kv(&["schedule=wsd", "warmup=0", "decay=0"]), 10, 763, false, true).unwrap();
+        assert_eq!(plain.lr(0, 1), 0.001);
+        // All decay, and all warmup.
+        let all = lr_schedule(&kv(&["schedule=wsd", "warmup=0", "decay=10", "lr-end=0"]), 10, 100, false, true).unwrap();
+        assert!(all.lr(0, 1) < 0.001 && all.lr(0, 1) > 0.0009);
+        assert_eq!(all.lr(0, 10), 0.0);
+        let up = lr_schedule(&kv(&["schedule=wsd", "warmup=10", "decay=0"]), 10, 100, false, true).unwrap();
+        assert!(close(up.lr(99, 10), 0.001));
+    }
+
+    /// `batch=` with the default schedule: the 1000 warmup batches carry on
+    /// into superbatch 2 when a superbatch has fewer.
+    #[test]
+    fn warmup_spans_short_superbatches_with_batch() {
+        let s = lr_schedule(&kv(&["batch=131072"]), 850, 763, true, true).unwrap();
+        assert!(close(s.lr(762, 1), 0.001 * 763.0 / 1000.0));
+        let base = s.inner.lr(0, 2);
+        assert!(close(s.lr(0, 2), base * 764.0 / 1000.0));
+        assert_eq!(s.lr(237, 2), base);
+        assert_eq!(s.lr(0, 3), s.inner.lr(0, 3));
+    }
+
+    #[test]
+    fn schedule_option_errors() {
+        let err = |args: &[&str]| lr_schedule(&kv(args), 100, 6104, true, false).unwrap_err();
+        assert!(err(&["schedule=linear"]).contains("unknown schedule=linear"));
+        assert!(err(&["warmup=5"]).contains("warmup= is for schedule=wsd"));
+        assert!(err(&["schedule=cosine", "decay=5"]).contains("decay= is for schedule=wsd"));
+        assert!(err(&["schedule=wsd", "warmup=60", "decay=41"]).contains("more than superbatches=100"));
+        assert!(err(&["schedule=wsd", "warmup=x"]).contains("bad value for warmup"));
+        assert!(err(&["schedule=wsd", "decay=-1"]).contains("bad value for decay"));
+        assert!(err(&["lr=fast"]).contains("bad value for lr"));
+        assert!(err(&["lr=-0.001"]).contains("not negative"));
+        assert!(err(&["lr=nan"]).contains("must be numbers"));
+        assert!(err(&["lr-end=-1"]).contains("not negative"));
+        assert!(err(&["lr-end=0.1", "final-lr=0.1"]).contains("same option"));
+        assert!(lr_schedule(&kv(&["schedule=wsd", "warmup=60", "decay=40"]), 100, 6104, true, false).is_ok());
+    }
+
+    #[test]
+    fn init_option_errors() {
+        let dir = std::env::temp_dir().join(format!("esper-init-test-{}", std::process::id()));
+        let ckpt = dir.join("esper-850").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(format!("{ckpt}/optimiser_state")).unwrap();
+        let arg = format!("init={ckpt}");
+        assert_eq!(init(&kv(&[]), 1).unwrap(), None);
+        assert_eq!(init(&kv(&[]), 5).unwrap(), None);
+        // No weights file yet.
+        assert!(init(&kv(&[&arg]), 1).unwrap_err().contains("optimiser_state/weights.bin"));
+        std::fs::write(format!("{ckpt}/optimiser_state/weights.bin"), b"x").unwrap();
+        assert_eq!(init(&kv(&[&arg]), 1).unwrap(), Some(ckpt.clone()));
+        assert!(init(&kv(&[&arg, "resume=other"]), 1).unwrap_err().contains("give one"));
+        assert!(init(&kv(&[&arg]), 2).unwrap_err().contains("not start=2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

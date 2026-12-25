@@ -17,7 +17,7 @@ use bullet::{
         inputs::{ChessBucketsMirrored, SparseInputType, get_num_buckets},
         outputs::{MaterialCount, OutputBuckets},
     },
-    trainer::schedule::lr::{self, LrScheduler},
+    trainer::schedule::lr::LrScheduler,
     value::save::save_to_checkpoint,
 };
 use bullet_compiler::tensor::{DType, IRTrace, TType, TValue};
@@ -39,7 +39,7 @@ use bullet_trainer::{
 use bulletformat::ChessBoard;
 
 use crate::{
-    Extras, L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, WARMUP_BATCHES,
+    Curve, Extras, L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE,
     head_map, head_params, l1_scale, l2_inputs, l2_scale, raw_head, threats,
 };
 
@@ -192,15 +192,18 @@ pub struct Config {
     pub hl: usize,
     pub layout: [usize; 32],
     pub out: String,
+    /// A checkpoint of this run to carry on from: weights and optimiser state.
     pub resume: Option<String>,
+    /// A checkpoint to start a new run from: its weights only.
+    pub init: Option<String>,
     pub start: usize,
     /// The last superbatch of this run; the learning rate still follows its
-    /// curve to `superbatches`.
+    /// curve to the run's full length.
     pub stop: usize,
-    pub superbatches: usize,
+    /// Positions in a batch.
+    pub batch: usize,
     pub batches: usize,
-    pub lr: f32,
-    pub final_lr: f32,
+    pub lr_schedule: LinearWarmup<Curve>,
     pub wdl: f32,
     pub eval_scale: f32,
     pub loss: Loss,
@@ -497,20 +500,22 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
+    if let Some(ckpt) = &cfg.init {
+        // The weights alone: momentum and velocity stay at the zeros a new run starts with.
+        optimiser
+            .load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin"))
+            .map_err(|e| format!("{ckpt}: {e:?}"))?;
+    }
     let format = saved_format(ib);
     let _ = std::fs::create_dir_all(&cfg.out);
     let schedule = TrainingSchedule {
         steps: TrainingSteps {
-            batch_size: 16_384,
+            batch_size: cfg.batch,
             batches_per_superbatch: cfg.batches,
             start_superbatch: cfg.start,
             end_superbatch: cfg.stop,
         },
-        lr_schedule: LinearWarmup {
-            inner: lr::CosineDecayLR { initial_lr: cfg.lr, final_lr: cfg.final_lr, final_superbatch: cfg.superbatches },
-            warmup_batches: if cfg.dual { WARMUP_BATCHES } else { 0 },
-        }
-        .boxed(),
+        lr_schedule: cfg.lr_schedule.clone().boxed(),
         log_rate: 128,
         track_grad_norms: false,
     };

@@ -1,5 +1,6 @@
 //! UCI protocol front end.
 
+use crate::bitboard::popcount;
 use crate::book::{self, Book};
 use crate::exp::Experience;
 use crate::movegen::{legal_moves, parse_move, parse_san, perft, to_san};
@@ -439,6 +440,29 @@ fn find_file(name: &str) -> Option<String> {
     candidates.iter().find(|c| c.is_file()).map(|c| c.to_string_lossy().into_owned())
 }
 
+/// The move that ends the game as a draw at once (bare material, stalemate or the
+/// 50-move rule), when the side to move has at most one minor piece and so next to
+/// nothing to win. To a search it scores the same as any other drawn move, and
+/// shuffling on can lose on time.
+fn instant_draw(pos: &Position) -> Option<Move> {
+    let own = |pt: usize| popcount(pos.by_color[pos.stm] & pos.by_type[pt]);
+    if own(PAWN) + own(ROOK) + own(QUEEN) > 0 || own(KNIGHT) + own(BISHOP) > 1 {
+        return None;
+    }
+    let mut draw = None;
+    for m in legal_moves(pos) {
+        let next = pos.make(m);
+        let stuck = legal_moves(&next).is_empty();
+        if stuck && next.checkers != 0 {
+            return None; // mate
+        }
+        if stuck || next.rule50 >= 100 || next.insufficient_material() {
+            draw = draw.or(Some(m));
+        }
+    }
+    draw
+}
+
 impl Engine {
     pub fn new(net: Network) -> Engine {
         crate::tune::apply_profile(net.profile());
@@ -537,7 +561,23 @@ impl Engine {
                         } else {
                             None
                         };
-                        if let Some(r) = &root_tb {
+                        // Analysis is left to search on, and a tablebase win is not given away.
+                        let draw = if !book_played
+                            && !silent
+                            && multipv == 1
+                            && limits.searchmoves.is_empty()
+                            && strength.is_none()
+                            && !limits.infinite
+                            && root_tb.as_ref().is_none_or(|r| tb::outcome(r.wdl, &tb_cfg) <= 0)
+                        {
+                            instant_draw(&pos)
+                        } else {
+                            None
+                        };
+                        let tb_hits = root_tb.is_some() as u32;
+                        if let Some(mv) = draw {
+                            root_tb = Some(tb::RootResult { mv, wdl: 0, dtz: 0, keeping: vec![mv] });
+                        } else if let Some(r) = &root_tb {
                             if tb::outcome(r.wdl, &tb_cfg) == 0 && r.keeping.len() > 1 {
                                 limits.searchmoves = r.keeping.clone();
                                 root_tb = None;
@@ -562,7 +602,7 @@ impl Engine {
                                 ""
                             };
                             println!(
-                                "info depth 1 seldepth 1 multipv 1 score cp {score}{wdl_str} nodes 0 nps 0 tbhits 1 time 0 pv {}",
+                                "info depth 1 seldepth 1 multipv 1 score cp {score}{wdl_str} nodes 0 nps 0 tbhits {tb_hits} time 0 pv {}",
                                 pos.move_to_uci(r.mv)
                             );
                             while (shared.pondering.0.load(Relaxed) || hold) && !shared.stop.0.load(Relaxed) {
@@ -2098,6 +2138,36 @@ impl Drop for Engine {
         if let Some(h) = self.coord_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod instant_draw_tests {
+    use super::*;
+
+    fn draw(fen: &str) -> Option<String> {
+        instant_draw(&Position::from_fen(fen).unwrap()).map(|m| m.to_uci())
+    }
+
+    #[test]
+    fn takes_a_draw_that_ends_the_game() {
+        // ZiSxS6gS: shuffled here until its flag fell instead of taking the last pawn.
+        assert_eq!(draw("8/8/8/8/8/6K1/4k2p/7B w - - 7 108").as_deref(), Some("g3h2"));
+        // The 50-move rule.
+        assert!(draw("8/8/8/8/8/k7/7p/4K2B w - - 99 150").is_some());
+        // Stalemate.
+        assert_eq!(draw("k7/p7/K7/8/7B/8/8/8 w - - 0 1").as_deref(), Some("h4g3"));
+    }
+
+    #[test]
+    fn plays_on_otherwise() {
+        // No move ends the game.
+        assert_eq!(draw("8/8/8/4K3/8/8/5k1p/7B w - - 3 106"), None);
+        // The same capture with a rook or a pawn left to win with.
+        assert_eq!(draw("8/8/8/R7/8/6K1/4k2p/7B w - - 7 108"), None);
+        assert_eq!(draw("8/P7/8/8/8/6K1/4k2p/7B w - - 7 108"), None);
+        // Nf2 is mate; the 50-move draw is there too.
+        assert_eq!(draw("8/8/8/8/6N1/8/7p/5K1k w - - 99 150"), None);
     }
 }
 

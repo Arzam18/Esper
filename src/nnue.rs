@@ -994,9 +994,9 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
         let from = pop_lsb(&mut sliders);
         let spc = tb.piece(from);
         let ray = if (diag_sliders >> from) & 1 != 0 { diag } else { ortho };
-        let mut beyond = ray & line(from, sq) & !between(from, sq) & !bit(from) & tb.targets(piece_type(spc));
-        while beyond != 0 {
-            let to = pop_lsb(&mut beyond);
+        let beyond = ray & line(from, sq) & !between(from, sq) & !bit(from) & tb.targets(piece_type(spc));
+        if beyond != 0 {
+            let to = lsb(beyond);
             without.push(threat_code(from, to, spc, tb.piece(to)));
         }
     }
@@ -2100,6 +2100,12 @@ impl NnueState {
     #[inline(always)]
     pub fn is_small(&self) -> bool {
         self.small.is_some() || self.bucketed.is_some()
+    }
+
+    /// The network is a bucketed one (see `bucketed.rs`), such as the embedded one.
+    #[inline(always)]
+    pub fn is_bucketed(&self) -> bool {
+        self.bucketed.is_some()
     }
 
     /// Start a new stack: the position at ply 0 is unrelated to anything before.

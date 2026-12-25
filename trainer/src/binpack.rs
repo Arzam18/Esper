@@ -3,7 +3,7 @@
 //! earlier run left off, instead of at the beginning of the first file.
 //!
 //! The trainer gives the number of positions already trained on
-//! (`(start - 1) * batches * 16384`). Positions are kept or dropped by the
+//! (`(start - 1) * batches * batch`). Positions are kept or dropped by the
 //! filter and binpacks compress unevenly, so that count is turned into bytes
 //! with the kept positions per byte measured on the first chunks of each file.
 //! Reading then starts at the first chunk boundary at or after that byte
