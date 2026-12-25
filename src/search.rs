@@ -184,6 +184,8 @@ const RACE_MIN_SHARE: f64 = 60.0;
 /// (582 games, no time forfeits, on machines with no network lag). Turn it
 /// back on if games are lost on time where there is lag.
 const TM_GUARD: bool = false;
+/// The share of a short clock no single move may touch (see its use).
+const LOW_CLOCK_KEEP: f64 = 0.75;
 /// The lag reserve may leave no less than this share of the clock to plan
 /// with. A reserve larger than the clock cannot be paid by moving fast: the
 /// game is lost on time unless the lag drops, and lag that high is usually a
@@ -1992,8 +1994,12 @@ impl Searcher {
                 }
                 // Stockfish lets one move use up to 81% of the clock. Low on time
                 // that leaves a few hundred milliseconds, which network lag can
-                // take: keep half the clock, up to a second plus the overhead.
-                let keep = (0.5 * t).min(1000.0 + 2.0 * overhead).max(reserve as f64);
+                // take: keep three quarters of the clock, up to a second plus the
+                // overhead. Living on the increment, the clock then settles at
+                // four increments and each move leaves three of them unused.
+                // Keeping half left one: 80 ms at 8+0.08, where a stall of the
+                // machine that long lost 11 of 8858 games on time.
+                let keep = (LOW_CLOCK_KEEP * t).min(1000.0 + 2.0 * overhead).max(reserve as f64);
                 let mut hard = hard.min(t - keep).max(1.0);
                 if let Some(cap) = race_cap {
                     // A long think on a falling score may run past the cap: to
