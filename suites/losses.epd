@@ -71,3 +71,26 @@ r2q1rk1/pb3p1p/1p1b4/1B1pNp2/P2P1P2/8/4Q1PP/R4RK1 b - - bm f6; am Qe7; id "e9eDr
 # Esper (4 threads, a new process each time) picks Rh2 43/100 at 0.23M nodes (as in the game,
 # 0.26 s), 33/100 at 0.5M, 15/100 at 1M, 1/50 at 2M and 0/25 at 4M, so here more time helps.
 8/8/3r4/1kn4P/p3pN2/6P1/4R3/1K6 w - - bm Ka2 g4 Rc2 Rb2 Ra2; am Rh2; id "cZFOQIF5.94";
+#
+# ccfj1ayh (devilfishbot, 30+0, Black vs PingYourKing): 29...Kh8 leaves the bishop on e6 to
+# 30.fxe6 Qxe6 31.Bd5, which Esper did not expect; Nxe5 first takes the pawn that backs it up.
+# Stockfish (2 threads, 27 s after each move): Nxe5 -1.07, Kh8 -1.74, g3 -3.08.
+# Esper (4 threads, a new process each time) picks Kh8 8/8 at 0.7M nodes (what it had in the
+# game), 8/8 at 3M, 5/5 at 9M and 2/3 at 25M (Nxe5 once), so more time is no fix.
+1rq3k1/ppp2pp1/2n1b3/4PP2/2p1B1p1/B1P4r/P4RK1/3RQ3 b - - bm Nxe5; am Kh8; id "ccfj1ayh.57";
+#
+# tLCSuTqe and ZI8i4UZn (EsperEngine, 1+0, 2026-12-27, Esper 4.2.3 as Black vs
+# blackEventhorizon): the book's Najdorf line ended with 16...gxh6 (now Nd5), and 17.g4 Nd5
+# lost to 18.Qxh6. Esper expected 18.g5 and scored it +0.33 and +0.62. Stockfish (2 threads,
+# 55 s after each move): Rfd8 -0.27, Kg7 -0.68, Rfc8 -0.86, Nd5 -3.11.
+# Esper (4 threads, a new process each time) picks Nd5 10/10 at 0.7M nodes (as in the games),
+# 9/10 at 3M, 0/6 at 10M and 0/3 at 30M, so more time helps, but only past bullet speed.
+1r3rk1/1bqnbp2/p2ppn1p/1p6/4PPPQ/PNNB4/1PP4P/1K1R3R b - - bm Rfd8 Kg7 Rfc8; am Nd5; id "tLCSuTqe.33";
+#
+# KHEe3dOn (devilfishzerotwo, 1+1, 2026-12-28, Esper 4.2.4 as Black vs abcd_engine): the rook
+# took a pawn with 33...Rxa4, which Esper scored -0.06, expecting a perpetual after 34.Rf1+
+# Ke7 35.Rc7+ Kd6 36.Rfc1 Ra3+ 37.Kf2 Bd7. It missed 38.Bc8, after which the h-pawn wins.
+# Stockfish (2 threads, 28 s after each move): Kf6 -1.34, Ke7 -1.47, Rxa4 -2.19.
+# Esper (4 threads, a new process each time) picks Rxa4 6/6 at 6.5M nodes (as in the game) and
+# 4/4 at 30M, so more time doesn't help.
+7r/p4k2/Bp2b1pP/4p3/P2rP3/2R1K3/6P1/7R b - - bm Kf6 Ke7; am Rxa4; id "KHEe3dOn.65";
