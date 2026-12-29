@@ -86,3 +86,11 @@ r2q1rk1/pb3p1p/1p1b4/1B1pNp2/P2P1P2/8/4Q1PP/R4RK1 b - - bm f6; am Qe7; id "e9eDr
 # Esper (4 threads, a new process each time) picks Nd5 10/10 at 0.7M nodes (as in the games),
 # 9/10 at 3M, 0/6 at 10M and 0/3 at 30M, so more time helps, but only past bullet speed.
 1r3rk1/1bqnbp2/p2ppn1p/1p6/4PPPQ/PNNB4/1PP4P/1K1R3R b - - bm Rfd8 Kg7 Rfc8; am Nd5; id "tLCSuTqe.33";
+#
+# KHEe3dOn (devilfishzerotwo, 1+1, 2026-12-28, Esper 4.2.4 as Black vs abcd_engine): the rook
+# took a pawn with 33...Rxa4, which Esper scored -0.06, expecting a perpetual after 34.Rf1+
+# Ke7 35.Rc7+ Kd6 36.Rfc1 Ra3+ 37.Kf2 Bd7. It missed 38.Bc8, after which the h-pawn wins.
+# Stockfish (2 threads, 28 s after each move): Kf6 -1.34, Ke7 -1.47, Rxa4 -2.19.
+# Esper (4 threads, a new process each time) picks Rxa4 6/6 at 6.5M nodes (as in the game) and
+# 4/4 at 30M, so more time doesn't help.
+7r/p4k2/Bp2b1pP/4p3/P2rP3/2R1K3/6P1/7R b - - bm Kf6 Ke7; am Rxa4; id "KHEe3dOn.65";
