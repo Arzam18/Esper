@@ -142,8 +142,6 @@ params! {
     // Move ordering
     T_OrdCapVictim = 7, 0, 20;
     T_OrdQuietThreat = 20, 0, 50;
-    T_OrdCheckSee = 75, 0, 300;
-    T_OrdCheckBonus = 16384, 6553, 27853;
     T_OrdLowPly = 8, 0, 24;
     T_OrdGoodCapDiv = 18, 6, 40;
     T_OrdSortLimit = 3560, 1424, 6052;
@@ -160,12 +158,8 @@ params! {
     T_ContW3 = 151, 60, 257;
     T_ContW4 = 257, 102, 437;
     T_ContW6 = 203, 81, 346;
-    T_ContAgree0 = 95, 40, 200;
-    T_ContAgree1 = 98, 40, 200;
-    T_ContAgree2 = 113, 40, 200;
-    T_ContAgree3 = 108, 40, 200;
-    T_ContAgree4 = 123, 40, 200;
-    T_ContAgree5 = 119, 40, 200;
+    T_ContAgreeBase = 96, 40, 200;
+    T_ContAgreeStep = 5, 0, 20;
     T_ContNearBonus = 73, 0, 200;
     T_QuietLowPly = 734, 293, 1248;
     T_QuietCont = 795, 318, 1352;
@@ -291,8 +285,7 @@ params! {
     T_DeeperMargin = 58, 0, 170;
     T_ShallowerMargin = 8, 0, 30;
     T_FullNoTtMove = 1244, 497, 2115;
-    T_FullReduce1 = 5114, 2045, 8694;
-    T_FullReduce2 = 5309, 2123, 9026;
+    T_FullReduce = 5210, 2084, 8857;
     // Aspiration window
     T_AspDelta = 5, 1, 20;
     T_AspMssDiv = 11172, 4468, 18993;

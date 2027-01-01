@@ -48,8 +48,8 @@
 //! perspective is rebuilt from a per-bucket cache of the last accumulator seen
 //! there, which only needs the pieces that moved since.
 
-use crate::bitboard::popcount;
-use crate::nnue::{IdxList, MAX_THREATS, THREAT_DIMS, ThreatLuts, build_luts, gen_threats, threat_changes_inc, threat_changes_move};
+use crate::bitboard::{bit, pop_lsb, popcount, tables};
+use crate::nnue::{IdxList, MAX_THREATS, THREAT_DIMS, gen_threats, threat_changes_inc, threat_changes_move};
 use crate::position::*;
 use crate::simd::{self, Level};
 use crate::threats;
@@ -140,15 +140,36 @@ unsafe impl Send for ThreatWeights {}
 unsafe impl Sync for ThreatWeights {}
 
 impl ThreatWeights {
-    fn from_bytes(raw: &[u8]) -> ThreatWeights {
-        if crate::mem::ENABLED && raw.len() >= 1024 * 1024 {
-            if let Some(large) = crate::mem::LargeAlloc::new(raw.len()) {
-                // SAFETY: `large` holds at least `raw.len()` bytes and is new.
-                unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), large.as_ptr(), raw.len()) };
-                return ThreatWeights { ptr: large.as_ptr() as *const i8, len: raw.len(), _large: Some(large), _vec: Vec::new() };
+    fn from_reordered(raw: &[u8], hl: usize, pairs: bool, tbl: &ReorderedTables) -> ThreatWeights {
+        if raw.is_empty() {
+            return ThreatWeights { ptr: std::ptr::null(), len: 0, _large: None, _vec: Vec::new() };
+        }
+        let rows = THREAT_DIMS + if pairs { PAIR_ROWS } else { 0 };
+        let bytes = rows * hl;
+        let fill = |dst: &mut [u8]| {
+            for (r, &feat) in tbl.thr_feat.iter().enumerate() {
+                let f = feat as usize;
+                dst[r * hl..(r + 1) * hl].copy_from_slice(&raw[f * hl..(f + 1) * hl]);
+            }
+            if pairs {
+                for (r, &feat) in tbl.pair_feat.iter().enumerate() {
+                    let f = THREAT_DIMS + feat as usize;
+                    let d = THREAT_DIMS + r;
+                    dst[d * hl..(d + 1) * hl].copy_from_slice(&raw[f * hl..(f + 1) * hl]);
+                }
+            }
+        };
+        if crate::mem::ENABLED && bytes >= 1024 * 1024 {
+            if let Some(large) = crate::mem::LargeAlloc::new(bytes) {
+                // SAFETY: `large` holds at least `bytes` bytes and is newly allocated.
+                let slice = unsafe { core::slice::from_raw_parts_mut(large.as_ptr(), bytes) };
+                fill(slice);
+                return ThreatWeights { ptr: large.as_ptr() as *const i8, len: bytes, _large: Some(large), _vec: Vec::new() };
             }
         }
-        let v: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
+        let mut v = vec![0u8; bytes];
+        fill(&mut v);
+        let v: Vec<i8> = v.into_iter().map(|b| b as i8).collect();
         ThreatWeights { ptr: v.as_ptr(), len: v.len(), _large: None, _vec: v }
     }
 }
@@ -171,10 +192,10 @@ pub struct BucketNet {
     /// `768 * input_buckets` rows of `hl`.
     ft_w: FtWeights,
     ft_b: Vec<i16>,
-    /// Threat input weights, `threats::COUNT` rows of `hl`; empty for a network
-    /// without threat inputs.
+    /// Threat input weights, reordered so the 4 `(persp, mirror)` variants of
+    /// each threat or pawn pair sit adjacent in memory (Stockfish d0c57b66).
     thr_w: ThreatWeights,
-    luts: Box<ThreatLuts>,
+    rtbl: &'static ReorderedTables,
     /// Layer 1 weights by group of four inputs: `[output bucket][group][L2][4]`,
     /// so each nonzero group adds one 64-byte block to the bucket's 16 sums.
     l1_g: Vec<i8>,
@@ -283,7 +304,8 @@ impl BucketNet {
         let f32s = |s: &[u8]| s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
         let ft_w = FtWeights::from_bytes(take(2 * 768 * ib * hl));
         let ft_b = i16s(take(2 * hl));
-        let thr_w = ThreatWeights::from_bytes(take(threat_rows * hl));
+        let rtbl = reordered_tables();
+        let thr_w = ThreatWeights::from_reordered(take(threat_rows * hl), hl, pairs, rtbl);
         let l1_w: Vec<i8> = take(ob * L2 * hl).iter().map(|&b| b as i8).collect();
         let mut l1_g = vec![0i8; ob * hl * L2];
         for b in 0..ob {
@@ -316,7 +338,7 @@ impl BucketNet {
             ft_w,
             ft_b,
             thr_w,
-            luts: build_luts(),
+            rtbl,
             l1_g,
             l1_b,
             l1_mul: l1_step.iter().map(|s| s / product_scale).collect(),
@@ -397,48 +419,350 @@ fn apply(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[
 // ---------------------------------------------------------------------------
 
 const _: () = assert!(threats::COUNT == THREAT_DIMS);
-// Rows of the threat table are named by u16, pawn pairs included.
-const _: () = assert!(threats::COUNT + threats::PAIRS <= 1 << 16);
+/// Number of reordered pawn-pair rows (402 groups of 4 `(persp, mirror)` variants).
+const PAIR_ROWS: usize = 1608;
+// Rows of the reordered threat + pawn-pair table fit in u16 (59,808 + 1,608 = 61,416).
+const _: () = assert!(THREAT_DIMS + PAIR_ROWS <= 1 << 16);
 
-/// The inputs for `persp` (king key `key`) of the threats `list`, less the ones
-/// that do not count; returns how many.
+/// Precomputed tables for Stockfish `d0c57b66`-style reordered threat and
+/// pawn-pair weights, where the 4 `(persp, mirror)` variants of every feature
+/// occupy `4 * group + (mirror << 1) | persp` so opposite perspectives differ
+/// only by a 1-2 bit XOR and share the same cache/TLB page.
+struct ReorderedTables {
+    pieces: [u32; 256],
+    squares: Box<[u16; 7 * 64 * 64]>,
+    pair_nums: Box<[u16; 2 * 64 * 64]>,
+    thr_feat: Vec<u16>,
+    pair_feat: Vec<u16>,
+}
+
+fn reordered_tables() -> &'static ReorderedTables {
+    static TABLES: std::sync::OnceLock<ReorderedTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(build_reordered_tables)
+}
+
+fn build_reordered_tables() -> ReorderedTables {
+    let t = tables();
+    let pseudo = |pt: usize, sq: usize| match pt {
+        KNIGHT => t.knight[sq],
+        BISHOP => t.bishop_empty[sq],
+        ROOK => t.rook_empty[sq],
+        QUEEN => t.bishop_empty[sq] | t.rook_empty[sq],
+        _ => t.king[sq],
+    };
+    let mut lut2 = [[[0u16; 64]; 64]; 7];
+    let mut before = [[0u16; 64]; 7];
+    let mut offsets = [0u32; 7];
+    for pt in PAWN..=KING {
+        let (mut offset, mut bef) = (0u32, 0u16);
+        for from in 0..64 {
+            let above = if pt == PAWN { t.pawn[WHITE][from] } else { pseudo(pt, from) };
+            let below = if pt == PAWN { t.pawn[BLACK][from] } else { above };
+            for to in 0..64 {
+                let attacks = if pt == PAWN && to < from { below } else { above };
+                lut2[pt][from][to] = (offset + popcount((bit(to) - 1) & attacks)) as u16;
+            }
+            before[pt][from] = bef;
+            if pt != PAWN || (8..56).contains(&from) {
+                let c = popcount(above);
+                offset += c;
+                if (from & 7) < 4 {
+                    bef += c as u16;
+                }
+            }
+        }
+        offsets[pt] = offset;
+    }
+
+    const VALID_TARGETS: [u32; 7] = [0, 4, 10, 8, 8, 10, 0];
+    const MAP: [[i32; 6]; 6] = [
+        [-1, 0, -1, 1, -1, -1],
+        [0, 1, 2, 3, 4, -1],
+        [0, 1, 2, 3, -1, -1],
+        [0, 1, 2, 3, -1, -1],
+        [0, 1, 2, 3, 4, -1],
+        [-1, -1, -1, -1, -1, -1],
+    ];
+    let all_pieces: Vec<u8> = (0..2).flat_map(|c| (PAWN..=KING).map(move |pt| make_piece(c, pt))).collect();
+    let mut lut1 = [[[0u32; 2]; 16]; 16];
+    let mut cumulative = 0u32;
+    for &attacker in &all_pieces {
+        let at = piece_type(attacker);
+        let per_piece = offsets[at];
+        let valid = VALID_TARGETS[at];
+        for &attacked in &all_pieces {
+            let enemy = (attacker ^ attacked) == 8;
+            let adt = piece_type(attacked);
+            let map = MAP[at - 1][adt - 1];
+            let semi_excluded = at == adt && (enemy || at != PAWN);
+            let feature = if map < 0 {
+                THREAT_DIMS as u32
+            } else {
+                cumulative + (piece_color(attacked) as u32 * (valid / 2) + map as u32) * per_piece
+            };
+            lut1[attacker as usize][attacked as usize][0] = feature;
+            lut1[attacker as usize][attacked as usize][1] = if semi_excluded { THREAT_DIMS as u32 } else { feature };
+        }
+        cumulative += valid * per_piece;
+    }
+    debug_assert_eq!(cumulative as usize, THREAT_DIMS);
+
+    let feature_index = |att: usize, from: usize, to: usize, tgt: usize| -> u32 {
+        lut1[att][tgt][(from < to) as usize] + lut2[att & 7][from][to] as u32
+    };
+    let row_index = |att: usize, from: usize, to: usize, tgt: usize| -> usize {
+        let us = att >> 3;
+        let pt = att & 7;
+        let mirror = ((from & 7) >= 4) as usize;
+        let turn = (56 * us) ^ (7 * mirror);
+        let (f, to_t) = (from ^ turn, to ^ turn);
+        let first = lut1[att ^ (8 * us)][tgt ^ (8 * us)][0] as usize / 2;
+        let row = &lut2[pt][f];
+        let threat = first + before[pt][f] as usize + row[to_t] as usize - row[0] as usize;
+        4 * threat + 2 * (mirror ^ (threat & 1)) + us
+    };
+
+    let mut thr_feat = vec![0u16; THREAT_DIMS];
+    for &att_p in &all_pieces {
+        let att = att_p as usize;
+        let pt = att & 7;
+        let us = att >> 3;
+        for &tgt_p in &all_pieces {
+            let tgt = tgt_p as usize;
+            if MAP[pt - 1][(tgt & 7) - 1] < 0 {
+                continue;
+            }
+            let (lo, hi) = if pt == PAWN { (8, 56) } else { (0, 64) };
+            for from in lo..hi {
+                let mut bb = if pt == PAWN { t.pawn[us][from] } else { pseudo(pt, from) };
+                while bb != 0 {
+                    let to = pop_lsb(&mut bb);
+                    let feat = feature_index(att, from, to, tgt);
+                    let fval = if (feat as usize) < THREAT_DIMS { feat } else { feature_index(tgt, to, from, att) };
+                    thr_feat[row_index(att, from, to, tgt)] = fval as u16;
+                }
+            }
+        }
+    }
+
+    let mut pieces = [0u32; 256];
+    for &att_p in &all_pieces {
+        let att = att_p as usize;
+        let us = att >> 3;
+        for &tgt_p in &all_pieces {
+            let tgt = tgt_p as usize;
+            let first = lut1[att ^ (8 * us)][tgt ^ (8 * us)];
+            let mutual = first[0] != first[1];
+            let enemy = (tgt >> 3) != us;
+            let none = first[0] == THREAT_DIMS as u32 || (mutual && enemy && us == BLACK);
+            pieces[tgt * 16 + att] = if none {
+                2
+            } else {
+                4 * (2 * first[0] + us as u32) + (mutual && !enemy) as u32
+            };
+        }
+    }
+
+    let mut squares = Box::new([0u16; 7 * 64 * 64]);
+    for pt in PAWN..=QUEEN {
+        for from in 0..64 {
+            let mirror = ((from & 7) >= 4) as usize;
+            let row = &lut2[pt][from ^ (7 * mirror)];
+            let first = before[pt][from ^ (7 * mirror)] as usize - row[0] as usize;
+            let base = (pt * 64 + from) * 64;
+            for to in 0..64 {
+                let threat = first + row[to ^ (7 * mirror)] as usize;
+                squares[base + to] = (4 * (4 * threat + 2 * (mirror ^ (threat & 1))) + (from < to) as usize) as u16;
+            }
+        }
+    }
+
+    // Reordered pawn-pair rows: 402 groups of 4 `(persp, mirror)` variants.
+    let mut pair_nums = Box::new([0u16; 2 * 64 * 64]);
+    let mut end = 0usize;
+    for mixed in 0..2 {
+        for a in 8..56 {
+            for b in 8..56 {
+                let files = (a & 7) as isize - (b & 7) as isize;
+                if !(-1..=1).contains(&files) || (a == b && mixed == 0) || pair_nums[(mixed * 64 + a) * 64 + b] != 0 {
+                    continue;
+                }
+                let mut set_p = |p: usize, q: usize, row: usize| {
+                    let slot = &mut pair_nums[(mixed * 64 + p) * 64 + q];
+                    if *slot == 0 {
+                        *slot = ((THREAT_DIMS + end) + (row ^ ((end / 2) & 2))) as u16;
+                    }
+                };
+                set_p(a, b, 0);
+                set_p(b, a, mixed);
+                set_p(a ^ 7, b ^ 7, 2);
+                set_p(b ^ 7, a ^ 7, 2 + mixed);
+                end += 4;
+            }
+        }
+    }
+    debug_assert_eq!(end, PAIR_ROWS);
+
+    let mut pair_feat = vec![0u16; PAIR_ROWS];
+    for mixed in 0..2 {
+        for a in 8..56 {
+            for b in 8..56 {
+                let files = (a & 7) as isize - (b & 7) as isize;
+                if !(-1..=1).contains(&files) || (a == b && mixed == 0) {
+                    continue;
+                }
+                let (sa, sb) = (a, b ^ (56 * mixed));
+                let r00 = pair_nums[(mixed * 64 + a) * 64 + b] as usize - THREAT_DIMS;
+                for persp in 0..2 {
+                    for mirror in 0..2 {
+                        let orient = (56 * persp) ^ (7 * mirror);
+                        let ia = 48 * persp + (sa ^ orient) - 8;
+                        let ib = 48 * (mixed ^ persp) + (sb ^ orient) - 8;
+                        let r = r00 ^ persp ^ (2 * mirror);
+                        pair_feat[r] = threats::pair_index(ia, ib) as u16;
+                    }
+                }
+            }
+        }
+    }
+
+    ReorderedTables { pieces, squares, pair_nums, thr_feat, pair_feat }
+}
+
+/// The reordered row indices for `persp` (king key `key`) of the threats `list`,
+/// less the ones that do not count; returns how many.
 #[inline(always)]
-fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [u16; MAX_ROWS]) -> usize {
-    let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
+fn threat_rows(tbl: &ReorderedTables, list: &[u32], persp: usize, key: usize, rows: &mut [u16; MAX_ROWS]) -> usize {
+    let xor = (persp ^ (2 * (key & 1))) as u16;
     let mut n = 0;
     for &t in list.iter().take(MAX_THREATS) {
-        let i = luts.threat_index(t, persp, orient) as usize;
-        // SAFETY: `n < MAX_THREATS` because we take at most `MAX_THREATS` items.
-        unsafe { *rows.get_unchecked_mut(n) = i as u16 };
-        n += (i < THREAT_DIMS) as usize;
+        let from = ((t >> 14) & 63) as usize;
+        let to = ((t >> 8) & 63) as usize;
+        let att = ((t >> 4) & 15) as usize;
+        let tgt = (t & 15) as usize;
+        let turn = 56 * (att >> 3);
+        let sq_idx = ((att & 7) * 64 + (from ^ turn)) * 64 + (to ^ turn);
+        // SAFETY: `sq_idx < 7 * 64 * 64`, `tgt * 16 + att < 256`, `n < MAX_THREATS`.
+        let rn = unsafe { *tbl.squares.get_unchecked(sq_idx) as u32 + *tbl.pieces.get_unchecked(tgt * 16 + att) };
+        unsafe { *rows.get_unchecked_mut(n) = ((rn >> 2) as u16) ^ xor };
+        n += ((rn & 2) == 0) as usize;
     }
     n
 }
 
-/// Appends to `rows` (`n` of them so far) the pawn-pair inputs for `persp`
-/// (king key `key`) of every pair with at least one pawn in `updated`, among
-/// the `white` and `black` pawns: rows of the threat table, after the threats'.
+/// The reordered row indices for both perspectives simultaneously, computing each
+/// threat once and deriving perspective 1 via a 1-2 bit XOR.
 #[inline(always)]
-fn pair_rows(persp: usize, key: usize, updated: u64, white: u64, black: u64, rows: &mut [u16; MAX_ROWS], n: &mut usize) {
+fn threat_rows_both(
+    tbl: &ReorderedTables,
+    list: &[u32],
+    k0: usize,
+    k1: usize,
+    rows0: &mut [u16; MAX_ROWS],
+    rows1: &mut [u16; MAX_ROWS],
+) -> usize {
+    let xor0 = (2 * (k0 & 1)) as u16;
+    let xor01 = (1 ^ (2 * ((k0 ^ k1) & 1))) as u16;
+    let mut n = 0;
+    for &t in list.iter().take(MAX_THREATS) {
+        let from = ((t >> 14) & 63) as usize;
+        let to = ((t >> 8) & 63) as usize;
+        let att = ((t >> 4) & 15) as usize;
+        let tgt = (t & 15) as usize;
+        let turn = 56 * (att >> 3);
+        let sq_idx = ((att & 7) * 64 + (from ^ turn)) * 64 + (to ^ turn);
+        // SAFETY: `sq_idx < 7 * 64 * 64`, `tgt * 16 + att < 256`, `n < MAX_THREATS`.
+        let rn = unsafe { *tbl.squares.get_unchecked(sq_idx) as u32 + *tbl.pieces.get_unchecked(tgt * 16 + att) };
+        let r0 = ((rn >> 2) as u16) ^ xor0;
+        unsafe {
+            *rows0.get_unchecked_mut(n) = r0;
+            *rows1.get_unchecked_mut(n) = r0 ^ xor01;
+        }
+        n += ((rn & 2) == 0) as usize;
+    }
+    n
+}
+
+/// Appends to `rows` (`n` of them so far) the reordered pawn-pair inputs for
+/// `persp` (king key `key`) of every pair with at least one pawn in `updated`.
+#[inline(always)]
+fn pair_rows(
+    tbl: &ReorderedTables,
+    persp: usize,
+    key: usize,
+    updated: u64,
+    white: u64,
+    black: u64,
+    rows: &mut [u16; MAX_ROWS],
+    n: &mut usize,
+) {
     const FILE_A: u64 = 0x0101_0101_0101_0101;
-    let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
-    // A pawn's number: its square from `persp` less 8, enemy pawns after own.
-    let id = |sq: usize| 48 * (((black >> sq) & 1) as usize ^ persp) + (sq ^ orient) - 8;
+    let xor = (persp ^ (2 * (key & 1))) as u16;
     let unchanged = (white | black) & !updated;
     let mut u = updated;
     while u != 0 {
         let a = u.trailing_zeros() as usize;
         u &= u - 1;
+        let ca = ((black >> a) & 1) as usize;
         let file = FILE_A << (a & 7);
         let near = file | ((file & !(FILE_A << 7)) << 1) | ((file & !FILE_A) >> 1);
-        // Each pair once: partners not updated, and updated ones not yet done.
         let mut partners = near & (unchanged | u);
-        let ia = id(a);
+        let a_or = a ^ (56 * ca);
+        let base_same = a_or * 64;
+        let base_diff = (64 + a_or) * 64;
+        let ca_xor = (ca as u16) ^ xor;
         while partners != 0 {
             let b = partners.trailing_zeros() as usize;
             partners &= partners - 1;
+            let cb = ((black >> b) & 1) as usize;
+            let base = if ca == cb { base_same } else { base_diff };
             if *n < MAX_ROWS {
-                rows[*n] = (THREAT_DIMS + threats::pair_index(ia, id(b))) as u16;
+                let r = unsafe { *tbl.pair_nums.get_unchecked(base + (b ^ (56 * cb))) } ^ ca_xor;
+                rows[*n] = r;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// Appends reordered pawn-pair inputs for both perspectives in one pass.
+#[inline(always)]
+fn pair_rows_both(
+    tbl: &ReorderedTables,
+    k0: usize,
+    k1: usize,
+    updated: u64,
+    white: u64,
+    black: u64,
+    rows0: &mut [u16; MAX_ROWS],
+    rows1: &mut [u16; MAX_ROWS],
+    n: &mut usize,
+) {
+    const FILE_A: u64 = 0x0101_0101_0101_0101;
+    let xor0 = (2 * (k0 & 1)) as u16;
+    let xor01 = (1 ^ (2 * ((k0 ^ k1) & 1))) as u16;
+    let unchanged = (white | black) & !updated;
+    let mut u = updated;
+    while u != 0 {
+        let a = u.trailing_zeros() as usize;
+        u &= u - 1;
+        let ca = ((black >> a) & 1) as usize;
+        let file = FILE_A << (a & 7);
+        let near = file | ((file & !(FILE_A << 7)) << 1) | ((file & !FILE_A) >> 1);
+        let mut partners = near & (unchanged | u);
+        let a_or = a ^ (56 * ca);
+        let base_same = a_or * 64;
+        let base_diff = (64 + a_or) * 64;
+        let ca_xor = (ca as u16) ^ xor0;
+        while partners != 0 {
+            let b = partners.trailing_zeros() as usize;
+            partners &= partners - 1;
+            let cb = ((black >> b) & 1) as usize;
+            let base = if ca == cb { base_same } else { base_diff };
+            if *n < MAX_ROWS {
+                let r0 = unsafe { *tbl.pair_nums.get_unchecked(base + (b ^ (56 * cb))) } ^ ca_xor;
+                rows0[*n] = r0;
+                rows1[*n] = r0 ^ xor01;
                 *n += 1;
             }
         }
@@ -468,12 +792,12 @@ impl ThreatStep {
     /// Adds the pawn-pair rows that pawns changing from `was` to `now` start
     /// and end.
     #[inline(always)]
-    fn pair_step(&mut self, persp: usize, key: usize, was: [u64; 2], now: [u64; 2]) {
+    fn pair_step(&mut self, tbl: &ReorderedTables, persp: usize, key: usize, was: [u64; 2], now: [u64; 2]) {
         if was == now {
             return;
         }
-        pair_rows(persp, key, (now[0] & !was[0]) | (now[1] & !was[1]), now[0], now[1], &mut self.a, &mut self.na);
-        pair_rows(persp, key, (was[0] & !now[0]) | (was[1] & !now[1]), was[0], was[1], &mut self.s, &mut self.ns);
+        pair_rows(tbl, persp, key, (now[0] & !was[0]) | (now[1] & !was[1]), now[0], now[1], &mut self.a, &mut self.na);
+        pair_rows(tbl, persp, key, (was[0] & !now[0]) | (was[1] & !now[1]), was[0], was[1], &mut self.s, &mut self.ns);
     }
     #[inline(always)]
     fn adds(&self) -> &[u16] {
@@ -2281,7 +2605,7 @@ pub struct BucketState {
     /// `[ply][perspective]`, each `hl` wide, in one allocation.
     acc: Vec<i16>,
     key: Vec<[usize; 2]>,
-    ok: Vec<[bool; 2]>,
+    acc_key: Vec<[u64; 2]>,
     mv: Vec<Option<Move>>,
     /// `[perspective][king key]` piece-square cache.
     cache: Vec<CacheEntry>,
@@ -2328,7 +2652,7 @@ impl BucketState {
             hl: net.hl,
             acc: vec![0; max_ply * 2 * net.hl],
             key: vec![[0; 2]; max_ply],
-            ok: vec![[false; 2]; max_ply],
+            acc_key: vec![[0; 2]; max_ply],
             mv: vec![None; max_ply],
             cache,
             thr_cache,
@@ -2347,23 +2671,28 @@ impl BucketState {
         }
     }
 
-    /// Start a new stack: the position at ply 0 is unrelated to anything before.
-    pub fn reset(&mut self) {
-        self.ok[0] = [false; 2];
+    #[inline(always)]
+    fn is_ok(&self, stack: &[Position], ply: usize, persp: usize) -> bool {
+        let k = stack[ply].key;
+        k != 0 && self.acc_key[ply][persp] == k
     }
 
-    /// Register the position at ply `j`: its accumulators are not computed yet.
+    /// Start a new stack: the position at ply 0 is unrelated to anything before.
+    pub fn reset(&mut self) {
+        self.acc_key[0] = [0; 2];
+    }
+
+    /// Register the position at ply `j`: keep any cached accumulator key so
+    /// re-entering the same position at `j` reuses it.
     #[cfg(test)]
     #[inline(always)]
     pub fn push(&mut self, j: usize) {
-        self.ok[j] = [false; 2];
         self.mv[j] = None;
     }
 
     /// Register the position at ply `j` reached by `mv` (enables fast-path diffing).
     #[inline(always)]
     pub fn push_move(&mut self, j: usize, mv: Move) {
-        self.ok[j] = [false; 2];
         self.mv[j] = Some(mv);
     }
 
@@ -2443,12 +2772,12 @@ impl BucketState {
             let from_zero = na + ns > n;
             let (add_slice, rem_slice) = if from_zero { (list, &[][..]) } else { (&added[..na], &removed[..ns]) };
             let rows = &mut self.thr_rows[persp];
-            rows.na = threat_rows(&net.luts, add_slice, persp, key, &mut rows.a);
-            rows.ns = threat_rows(&net.luts, rem_slice, persp, key, &mut rows.s);
+            rows.na = threat_rows(net.rtbl, add_slice, persp, key, &mut rows.a);
+            rows.ns = threat_rows(net.rtbl, rem_slice, persp, key, &mut rows.s);
             let now_pawns = pawns(pos);
             if net.pairs {
                 // The cached sum holds the cached position's pawn pairs too.
-                rows.pair_step(persp, key, if from_zero { [0; 2] } else { tc.pawns }, now_pawns);
+                rows.pair_step(net.rtbl, persp, key, if from_zero { [0; 2] } else { tc.pawns }, now_pawns);
             }
             let dst = &mut self.acc[at..at + hl];
             apply_threats_refresh(dst, &mut tc.thr, &net.thr_w, rows.adds(), rows.subs(), from_zero);
@@ -2457,7 +2786,7 @@ impl BucketState {
             tc.pawns = now_pawns;
         }
         self.key[ply][persp] = key;
-        self.ok[ply][persp] = true;
+        self.acc_key[ply][persp] = pos.key;
     }
 
     /// Hybrid step when `persp`'s king changed bucket on the same wing
@@ -2482,7 +2811,7 @@ impl BucketState {
             rows.subs(),
         );
         self.key[j][persp] = new_key;
-        self.ok[j][persp] = true;
+        self.acc_key[j][persp] = p1.key;
     }
 
     /// Incremental step for one perspective from ply `j - 1` to `j` (king key unchanged).
@@ -2497,7 +2826,7 @@ impl BucketState {
             let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
             let dst = &mut hi[persp * hl..(persp + 1) * hl];
             dst.copy_from_slice(prev);
-            self.ok[j][persp] = true;
+            self.acc_key[j][persp] = p1.key;
             return;
         }
         let (mut adds, mut subs) = ([0usize; 4], [0usize; 4]);
@@ -2527,7 +2856,7 @@ impl BucketState {
                 let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
                 let dst = &mut hi[persp * hl..(persp + 1) * hl];
                 dst.copy_from_slice(prev);
-                self.ok[j][persp] = true;
+                self.acc_key[j][persp] = p1.key;
                 return;
             }
             let mut c = changed;
@@ -2562,7 +2891,7 @@ impl BucketState {
             let dst = &mut hi[persp * hl..(persp + 1) * hl];
             apply_step(dst, prev, net, &adds[..na], &subs[..ns], rows.adds(), rows.subs());
         }
-        self.ok[j][persp] = true;
+        self.acc_key[j][persp] = p1.key;
     }
 
     /// Finds the threat rows a step from `p0` to `p1` adds and removes for
@@ -2582,10 +2911,10 @@ impl BucketState {
             self.thr_keys = [p0.key, p1.key];
         }
         let rows = &mut self.thr_rows[persp];
-        rows.na = threat_rows(&net.luts, self.thr_added.as_slice(), persp, key, &mut rows.a);
-        rows.ns = threat_rows(&net.luts, self.thr_removed.as_slice(), persp, key, &mut rows.s);
+        rows.na = threat_rows(net.rtbl, self.thr_added.as_slice(), persp, key, &mut rows.a);
+        rows.ns = threat_rows(net.rtbl, self.thr_removed.as_slice(), persp, key, &mut rows.s);
         if net.pairs {
-            rows.pair_step(persp, key, pawns(p0), pawns(p1));
+            rows.pair_step(net.rtbl, persp, key, pawns(p0), pawns(p1));
         }
         let w = net.thr_w.as_ptr();
         for &r in rows.adds().iter().chain(rows.subs()) {
@@ -2593,16 +2922,50 @@ impl BucketState {
         }
     }
 
+    /// Finds the reordered threat + pawn-pair rows for both perspectives in one
+    /// pass and prefetches them together.
+    #[inline(always)]
+    fn threat_step_rows_both(&mut self, net: &BucketNet, p0: &Position, p1: &Position, mv: Option<Move>, k0: usize, k1: usize) {
+        if self.thr_keys != [p0.key, p1.key] {
+            self.thr_added.clear();
+            self.thr_removed.clear();
+            if let Some(m) = mv {
+                threat_changes_move(p0, p1, m, &mut self.thr_added, &mut self.thr_removed);
+            } else {
+                threat_changes_inc(p0, p1, &mut self.thr_added, &mut self.thr_removed);
+            }
+            self.thr_keys = [p0.key, p1.key];
+        }
+        let [r0, r1] = &mut *self.thr_rows;
+        let na = threat_rows_both(net.rtbl, self.thr_added.as_slice(), k0, k1, &mut r0.a, &mut r1.a);
+        let ns = threat_rows_both(net.rtbl, self.thr_removed.as_slice(), k0, k1, &mut r0.s, &mut r1.s);
+        r0.na = na;
+        r0.ns = ns;
+        if net.pairs {
+            let (was, now) = (pawns(p0), pawns(p1));
+            if was != now {
+                pair_rows_both(net.rtbl, k0, k1, (now[0] & !was[0]) | (now[1] & !was[1]), now[0], now[1], &mut r0.a, &mut r1.a, &mut r0.na);
+                pair_rows_both(net.rtbl, k0, k1, (was[0] & !now[0]) | (was[1] & !now[1]), was[0], was[1], &mut r0.s, &mut r1.s, &mut r0.ns);
+            }
+        }
+        r1.na = r0.na;
+        r1.ns = r0.ns;
+        let w = net.thr_w.as_ptr();
+        for &r in r0.adds().iter().chain(r0.subs()).chain(r1.adds()).chain(r1.subs()) {
+            prefetch_threat_row(w.wrapping_add(r as usize * self.hl), self.hl);
+        }
+    }
+
     /// Ensure `self.acc[ply][persp]` is up to date.
     fn ensure(&mut self, net: &BucketNet, stack: &[Position], ply: usize, persp: usize) {
-        if self.ok[ply][persp] {
+        if self.is_ok(stack, ply, persp) {
             return;
         }
         let mut k = ply;
-        while !self.ok[k][persp] && k > 0 {
+        while !self.is_ok(stack, k, persp) && k > 0 {
             k -= 1;
         }
-        if !self.ok[k][persp] {
+        if !self.is_ok(stack, k, persp) {
             self.refresh(net, &stack[ply], ply, persp);
             return;
         }
@@ -2645,7 +3008,7 @@ impl BucketState {
         if mv == Some(Move::NONE) {
             let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
             hi[..2 * hl].copy_from_slice(&lo[(j - 1) * 2 * hl..j * 2 * hl]);
-            self.ok[j] = [true, true];
+            self.acc_key[j] = [p1.key; 2];
             return;
         }
         let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
@@ -2676,7 +3039,7 @@ impl BucketState {
             if changed == 0 {
                 let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
                 hi[..2 * hl].copy_from_slice(&lo[(j - 1) * 2 * hl..j * 2 * hl]);
-                self.ok[j] = [true, true];
+                self.acc_key[j] = [p1.key; 2];
                 return;
             }
             let mut c = changed;
@@ -2714,8 +3077,7 @@ impl BucketState {
         }
         let threats = !net.thr_w.is_empty();
         if threats {
-            self.threat_step_rows(net, p0, p1, mv, 0, k0);
-            self.threat_step_rows(net, p0, p1, mv, 1, k1);
+            self.threat_step_rows_both(net, p0, p1, mv, k0, k1);
         }
         let rows = &self.thr_rows;
         let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
@@ -2728,22 +3090,22 @@ impl BucketState {
                 apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
             }
         }
-        self.ok[j] = [true, true];
+        self.acc_key[j] = [p1.key; 2];
     }
 
     /// Network output for `stack[ply]` from the side to move's point of view, in
     /// the search's internal score units.
     pub fn evaluate(&mut self, net: &BucketNet, stack: &[Position], ply: usize) -> i32 {
-        if !(self.ok[ply][0] && self.ok[ply][1]) {
+        if !(self.is_ok(stack, ply, 0) && self.is_ok(stack, ply, 1)) {
             // Fast path: when both perspectives share the same valid ancestor ply
             // and neither king changed bucket on the way, step both together ply
             // by ply so `threat_changes_inc` runs once per ply and persp 1's
             // prefetches overlap with persp 0's update.
             let mut k = ply;
-            while k > 0 && !self.ok[k][0] && !self.ok[k][1] {
+            while k > 0 && !self.is_ok(stack, k, 0) && !self.is_ok(stack, k, 1) {
                 k -= 1;
             }
-            if k < ply && self.ok[k][0] && self.ok[k][1] {
+            if k < ply && self.is_ok(stack, k, 0) && self.is_ok(stack, k, 1) {
                 let (k0, k1) = (self.key[k][0], self.key[k][1]);
                 if (k + 1..=ply).all(|j| net.king_key(&stack[j], 0) == k0 && net.king_key(&stack[j], 1) == k1) {
                     for j in k + 1..=ply {
@@ -2903,7 +3265,11 @@ pub fn reorder(data: &[u8], positions: &[Position]) -> Result<Reordered, String>
     let old = |n: usize| if n < half { order[n] } else { half + order[n - half] };
     let mut file = data.to_vec();
     let mut at = net.body_at;
-    let threat_rows = net.thr_w.len() / hl;
+    let threat_rows = if net.thr_w.is_empty() {
+        0
+    } else {
+        threats::COUNT + if net.pairs { threats::PAIRS } else { 0 }
+    };
     for (rows, size) in [(768 * net.input_buckets + 1, 2), (threat_rows, 1), (net.heads * L2, 1)] {
         for _ in 0..rows {
             for n in 0..hl {
@@ -3275,7 +3641,15 @@ mod tests {
                 board[sq ^ orient] = (1 + (piece_color(pc) ^ persp) * 6 + piece_type(pc) - 1) as u8;
             }
         }
-        let mut add = |row: usize| {
+        let mut feat_to_row = vec![usize::MAX; threats::COUNT + threats::PAIRS];
+        for (r, &f) in net.rtbl.thr_feat.iter().enumerate() {
+            feat_to_row[f as usize] = r;
+        }
+        for (r, &f) in net.rtbl.pair_feat.iter().enumerate() {
+            feat_to_row[threats::COUNT + f as usize] = THREAT_DIMS + r;
+        }
+        let mut add = |feat: usize| {
+            let row = feat_to_row[feat];
             for (a, &w) in acc.iter_mut().zip(&net.thr_w[row * net.hl..]) {
                 *a += w as i16;
             }
