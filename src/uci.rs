@@ -378,6 +378,12 @@ pub struct Engine {
     prep_file: String,
     /// Where the opponents' preparation files are (`PrepDir`): NAME.bin each.
     prep_dir: String,
+    /// Our rating less the opponent's (`UCI_RatingAdv`); 0 if unknown.
+    rating_adv: i32,
+    /// The preparation for weaker opponents (`WeakPrepFile`): used in place
+    /// of `PrepFile` when `rating_adv` is at least `weak_prep_gap` (0: never).
+    weak_prep_file: String,
+    weak_prep_gap: i32,
     prep: Option<Book>,
     prep_loaded: bool,
     /// The limits of a `go ponder` on a book position: nothing is searched
@@ -733,6 +739,9 @@ impl Engine {
             book_spacing: BOOK_MOVE_SPACING_MS,
             prep_file: "esper-prep.bin".to_string(),
             prep_dir: "prep".to_string(),
+            rating_adv: 0,
+            weak_prep_file: "esper-prep-weak.bin".to_string(),
+            weak_prep_gap: 75,
             prep: None,
             prep_loaded: false,
             ponder_book: None,
@@ -1016,7 +1025,11 @@ impl Engine {
         self.prep_loaded = true;
         self.prep = None;
         let against = prep_name(&self.opp_name).and_then(|n| find_file(&format!("{}/{n}.bin", self.prep_dir)));
-        if let Some(path) = against.or_else(|| find_file(&self.prep_file)) {
+        // Against a weaker opponent a draw costs rating, so the moves that won
+        // most against weaker opponents are played, not those that held equals.
+        let weaker = self.weak_prep_gap > 0 && self.rating_adv >= self.weak_prep_gap;
+        let weak = if weaker { find_file(&self.weak_prep_file) } else { None };
+        if let Some(path) = against.or(weak).or_else(|| find_file(&self.prep_file)) {
             match Book::load(&path) {
                 Ok(b) => {
                     println!("info string preparation {} loaded: {} entries", b.name, b.len());
@@ -1505,6 +1518,29 @@ impl Engine {
                 // Preparation against this opponent takes the place of `PrepFile`.
                 if name != self.opp_name {
                     self.opp_name = name;
+                    self.prep_loaded = false;
+                }
+                // A client that knows both ratings sends UCI_RatingAdv after
+                // this; one that does not must not leave the last game's.
+                if self.rating_adv != 0 {
+                    self.rating_adv = 0;
+                    self.prep_loaded = false;
+                }
+            }
+            "uci_ratingadv" => {
+                if let Ok(n) = value.trim().parse::<i32>() {
+                    self.rating_adv = n;
+                    self.prep_loaded = false;
+                }
+            }
+            "weakprepfile" => {
+                let v = value.trim();
+                self.weak_prep_file = if v.is_empty() || v == "<empty>" { "esper-prep-weak.bin".to_string() } else { v.to_string() };
+                self.prep_loaded = false;
+            }
+            "weakprepgap" => {
+                if let Ok(n) = value.trim().parse::<i32>() {
+                    self.weak_prep_gap = n.clamp(0, 4000);
                     self.prep_loaded = false;
                 }
             }
@@ -2002,6 +2038,9 @@ impl Engine {
                 println!("option name BookCheck type check default false");
                 println!("option name PrepFile type string default esper-prep.bin");
                 println!("option name PrepDir type string default prep");
+                println!("option name UCI_RatingAdv type spin default 0 min -4000 max 4000");
+                println!("option name WeakPrepFile type string default esper-prep-weak.bin");
+                println!("option name WeakPrepGap type spin default 75 min 0 max 4000");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name BookMoveSpacing type spin default {BOOK_MOVE_SPACING_MS} min 0 max 5000");
                 println!("option name UCI_LimitStrength type check default false");

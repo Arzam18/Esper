@@ -437,6 +437,9 @@ esper -t 4 bench
 | `BookMinWeight` | 10 | Never draw a book or preparation move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
 | `PrepFile` | `esper-prep.bin` | The engine's own preparation, written by `prepare` and played from before the book |
+| `UCI_RatingAdv` | 0 | The engine's rating less the opponent's, from the client; 0 when unknown |
+| `WeakPrepFile` | `esper-prep-weak.bin` | The preparation for weaker opponents, written by `tools/repertoire.py`: used in place of `PrepFile` when `UCI_RatingAdv` is at least `WeakPrepGap` and `PrepDir` has no file for the opponent |
+| `WeakPrepGap` | 75 | The rating lead from which `WeakPrepFile` is used; 0 never uses it |
 | `PrepDir` | `prep` | The folder with one preparation file per opponent (`NAME.bin`), used in place of `PrepFile` when `UCI_Opponent` names that opponent. Like `PrepFile` it may be an absolute path; a relative one is looked up in the working directory and beside the executable |
 | `BookCheck` | false | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |

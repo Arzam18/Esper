@@ -94,8 +94,12 @@ token is all that stands between the hub and anyone who can connect to it. Keep
 the hub on 127.0.0.1 and use --via (or put it behind HTTPS); do not open its
 port to the internet over plain HTTP.
 
-Give a worker no more --concurrency than the machine has physical cores, and
-nothing else heavy to do: an engine starved of CPU loses on time.
+Give a worker no more --concurrency than the machine has physical cores: an
+engine starved of CPU loses on time. A worker watches what else its machine is
+doing and plays only on the cores other programs leave free (none, while they
+use them all), so it can share a machine with, say, a lichess bot; --spare N
+keeps N more cores free, and --ignore-load turns this off. A test's result
+names the workers that lost games on time.
 """
 import argparse
 import glob
@@ -133,6 +137,15 @@ NATIVE = ["-C", "target-cpu=native"]
 # its own in the answer to /have; a test that needs one is kept from the rest.
 CAPABILITIES = ("chess960", "threads", "tunables")
 VARIANTS = ("standard", "chess960")
+
+
+def forfeit_warning(reasons, by_worker):
+    """The lines that say how many games were lost on time, and on which workers."""
+    forfeits = sum(v for k, v in reasons.items() if k.startswith("time forfeit"))
+    if not forfeits:
+        return []
+    where = ", ".join(f"{n} {g}" for n, g in sorted(by_worker.items(), key=lambda kv: -kv[1]))
+    return [f"  WARNING: {forfeits} games lost on time" + (f" ({where})" if where else "")]
 
 
 def load_sprt():
@@ -229,6 +242,7 @@ class Run:
         self.reasons = saved.get("reasons", {})
         self.done = set(saved.get("done", []))
         self.games_by = saved.get("games_by", {})
+        self.forfeits_by = saved.get("forfeits_by", {})
         self.state = saved.get("state", "queued")  # queued, running, finished, stopped
         self.verdict = saved.get("verdict")
         self.created = saved.get("created", time.time())
@@ -242,7 +256,7 @@ class Run:
     def save(self):
         write_json(os.path.join(self.hub.dir, "tests", self.id + ".json"), {
             "spec": self.spec, "penta": self.penta, "wdl": self.wdl, "reasons": self.reasons,
-            "done": sorted(self.done), "games_by": self.games_by, "state": self.state, "verdict": self.verdict,
+            "done": sorted(self.done), "games_by": self.games_by, "forfeits_by": self.forfeits_by, "state": self.state, "verdict": self.verdict,
             "created": self.created, "ended": self.ended})
 
     def title(self):
@@ -333,9 +347,7 @@ class Run:
                f"  result: {result}",
                "  terminations: " + ", ".join(f"{k} {v}" for k, v in sorted(self.reasons.items(), key=lambda kv: -kv[1])),
                "  games by worker: " + ", ".join(f"{n} {g}" for n, g in sorted(self.games_by.items()))]
-        forfeits = sum(v for k, v in self.reasons.items() if k.startswith("time forfeit"))
-        if forfeits:
-            out.append(f"  WARNING: {forfeits} games lost on time")
+        out += forfeit_warning(self.reasons, self.forfeits_by)
         return "\n".join(out)
 
     def take(self, worker):
@@ -373,6 +385,8 @@ class Run:
             self.wdl[0 if s == 1 else 1 if s == 0.5 else 2] += 1
         for why in (str(r.get("why1", "?"))[:80], str(r.get("why2", "?"))[:80]):
             self.reasons[why] = self.reasons.get(why, 0) + 1
+            if why.startswith("time forfeit"):
+                self.forfeits_by[worker] = self.forfeits_by.get(worker, 0) + 1
         l = self.sprt.llr(self.penta, self.spec["elo0"], self.spec["elo1"])
         if l >= self.upper:
             self.verdict = "H1 accepted: the new build is stronger"
@@ -413,6 +427,7 @@ class SpsaRun:
         self.wdl = saved.get("wdl", [0, 0, 0])  # games of the theta+ side
         self.reasons = saved.get("reasons", {})
         self.games_by = saved.get("games_by", {})
+        self.forfeits_by = saved.get("forfeits_by", {})
         self.history = saved.get("history", [])  # [{"pairs", "theta"}] now and then
         self.state = saved.get("state", "queued")
         self.created = saved.get("created", time.time())
@@ -429,7 +444,7 @@ class SpsaRun:
     def save(self):
         write_json(os.path.join(self.hub.dir, "tests", self.id + ".json"), {
             "spec": self.spec, "theta": self.theta, "pairs_done": self.pairs_done, "wdl": self.wdl,
-            "reasons": self.reasons, "games_by": self.games_by, "history": self.history, "state": self.state,
+            "reasons": self.reasons, "games_by": self.games_by, "forfeits_by": self.forfeits_by, "history": self.history, "state": self.state,
             "created": self.created, "ended": self.ended})
 
     def title(self):
@@ -528,9 +543,7 @@ class SpsaRun:
                 out.append("  new defaults for params! in src/tune.rs:")
                 out += [f"    {p['name']} = {values[p['name']]}, {p['min']}, {p['max']};" for p in changed]
             out.append("  as engine options: " + " ".join(f"{p['name']}={values[p['name']]}" for p in changed))
-        forfeits = sum(v for k, v in self.reasons.items() if k.startswith("time forfeit"))
-        if forfeits:
-            out.append(f"  WARNING: {forfeits} games lost on time")
+        out += forfeit_warning(self.reasons, self.forfeits_by)
         return "\n".join(out)
 
     def take(self, worker):
@@ -586,6 +599,8 @@ class SpsaRun:
         for why in r.get("why", [])[:len(games)]:
             why = str(why)[:80]
             self.reasons[why] = self.reasons.get(why, 0) + 1
+            if why.startswith("time forfeit"):
+                self.forfeits_by[worker] = self.forfeits_by.get(worker, 0) + 1
         if self.pairs_done >= self.spec["pairs"]:
             self.end("finished")
         else:
@@ -1846,7 +1861,124 @@ def set_tunables(player, values):
         proto.loop.call_soon_threadsafe(proto.send_line, f"setoption name {name} value {int(value)}")
 
 
-def play_test(link, cache, test, concurrency, sprt, plain=False):
+class WindowsBusy:
+    """Cores busy on this Windows machine since the last call (it has no load average)."""
+
+    def __init__(self):
+        import ctypes
+        self.ctypes, self.cpus = ctypes, os.cpu_count() or 1
+        self.last = self.read()
+
+    def read(self):
+        c = self.ctypes
+        idle, kernel, user = c.c_ulonglong(), c.c_ulonglong(), c.c_ulonglong()
+        if not c.windll.kernel32.GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)):
+            raise OSError("GetSystemTimes failed")
+        return idle.value, kernel.value + user.value  # kernel time includes idle time
+
+    def __call__(self):
+        now, last = self.read(), self.last
+        self.last = now
+        total = now[1] - last[1]
+        return self.cpus * (1 - (now[0] - last[0]) / total) if total > 0 else 0.0
+
+
+def machine_demand():
+    """(a function giving the cores' worth of work this machine wants, whether it is already a
+    one-minute average), or (None, False) where that cannot be measured.
+
+    Linux and macOS: the one-minute load average, which also counts threads waiting for a
+    core, so it shows by how much the machine is oversubscribed. Windows: cores busy.
+    """
+    if hasattr(os, "getloadavg"):
+        try:
+            os.getloadavg()
+            return (lambda: os.getloadavg()[0]), True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            return WindowsBusy(), False
+        except (OSError, AttributeError):
+            pass
+    return None, False
+
+
+class LoadGate:
+    """How many games this worker may play at once, given what else the machine is doing.
+
+    A game keeps one engine thinking all the time, so `held` games want held * threads
+    cores. Whatever the machine wants beyond that belongs to other programs (on the
+    VPSs, lichess bots that search on every core), and games are played only on the
+    cores those leave free: on a machine that is already full, none at all. Games on
+    an oversubscribed machine are lost on time and tell nothing, and they slow the
+    other programs down.
+
+    The machine's demand is a one-minute average, so this worker's own share is
+    averaged the same way before it is taken off; otherwise each game started or
+    ended would look like a change in the other programs for a minute.
+    """
+
+    def __init__(self, slots, threads=1, spare=0, cpus=None, demand=None, averaged=True, say=None):
+        self.slots, self.threads, self.spare = slots, max(1, threads), spare
+        self.cpus = cpus or os.cpu_count() or 1
+        self.demand, self.averaged, self.say = demand, averaged, say
+        self.allowed, self.held = slots, 0
+        self.ours = self.wanted = None  # one-minute averages, in cores
+        self.other = 0.0
+        self.cond = threading.Condition()
+        self.said, self.said_at = slots, 0.0
+
+    def enter(self, over):
+        """Wait for a free slot; False if the test ended first."""
+        with self.cond:
+            while self.held >= self.allowed:
+                if over.is_set():
+                    return False
+                self.cond.wait(1.0)
+            if over.is_set():
+                return False
+            self.held += 1
+            return True
+
+    def leave(self):
+        with self.cond:
+            self.held -= 1
+            self.cond.notify_all()
+
+    def step(self, dt):
+        """Measure again, `dt` seconds after the last time."""
+        if self.demand is None:
+            return
+        try:
+            wanted = float(self.demand())
+        except (OSError, ValueError):
+            return
+        k = 1 - math.exp(-dt / 60.0)
+        with self.cond:
+            ours = self.held * self.threads
+            self.ours = ours if self.ours is None else self.ours + k * (ours - self.ours)
+            if self.averaged or self.wanted is None:
+                self.wanted = wanted
+            else:
+                self.wanted += k * (wanted - self.wanted)
+            self.other = max(0.0, self.wanted - self.ours)
+            # Half a core of slack: the worker itself and the machine's small jobs are not a reason to drop a game.
+            free = self.cpus - self.spare - self.other + 0.5
+            allowed = min(self.slots, max(0, int(free // self.threads)))
+            if allowed != self.allowed:
+                self.allowed = allowed
+                self.cond.notify_all()
+            # Say so when games stop or start again, and otherwise at most once a minute.
+            now = time.monotonic()
+            if allowed != self.said and (allowed == 0 or self.said == 0 or now - self.said_at >= 60):
+                if self.say:
+                    self.say(f"other programs are using about {self.other:.1f} of {self.cpus} cores: "
+                             f"playing {allowed} of {self.slots} games at once")
+                self.said, self.said_at = allowed, now
+
+
+def play_test(link, cache, test, concurrency, sprt, plain=False, load_aware=False, spare=0):
     """Play pairs of one test until the hub says stop. True if it ended, False if the hub went away."""
     spsa = test.get("kind", "sprt") == "spsa"
     sides = ("engine",) if spsa else ("new", "base")
@@ -1895,6 +2027,27 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
     print(f"{'SPSA run' if spsa else 'test'} {test['id']}: playing {what}, {concurrency} games at once"
           + (f", {threads} threads an engine" if threads > 1 else ""), flush=True)
     over, gone, played = threading.Event(), threading.Event(), [0]
+    demand, averaged = machine_demand() if load_aware else (None, False)
+    gate = LoadGate(concurrency, threads, spare, demand=demand, averaged=averaged,
+                    say=lambda line: print(f"test {test['id']}: {line}", flush=True))
+    finished = threading.Event()
+
+    def watch_load(period=5.0):
+        idle = 0.0
+        while not finished.wait(period):
+            gate.step(period)
+            # A thread learns that the test ended when it asks for a game. With every
+            # game held back nobody asks, so ask here, or this worker would wait on a
+            # finished test for as long as the machine stays busy.
+            idle = idle + period if gate.held == 0 else 0.0
+            if idle >= 30:
+                idle = 0.0
+                try:
+                    now = link.json("/test")
+                except (OSError, ValueError):
+                    continue
+                if now is None or now["id"] != test["id"] or now["stopped"]:
+                    over.set()
 
     def ask(path, body):
         """Post, riding out a short outage; None once the hub has been gone for minutes."""
@@ -1937,31 +2090,36 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
             return
         try:
             while not over.is_set():
-                task = ask("/task", {})
-                if task is None or task.get("stop"):
-                    over.set()
+                if not gate.enter(over):
                     return
-                if "wait" in task:
-                    time.sleep(task["wait"])
-                    continue
-                scores, whys = [], []
-                for fen in task["fens"]:
-                    pair = []
-                    for white, black in ((plus, minus), (minus, plus)):
-                        # Set before every game: an engine that failed is restarted with its defaults.
-                        set_tunables(plus, task["plus"])
-                        set_tunables(minus, task["minus"])
-                        r, why = sprt.play_game(fen, white, black, base_s, inc_s, nodes=nodes)
-                        score = r if white is plus else 1.0 - r
-                        if why.startswith(("time forfeit", "engine error", "illegal")):
-                            why += " (theta-)" if score == 1.0 else " (theta+)"
-                        pair.append(score)
-                        whys.append(why)
-                    scores.append(pair)
-                answer = ask("/result", {"task": task["task"], "scores": scores, "why": whys})
-                played[0] += 2 * len(scores)
-                if answer is None or answer.get("stop"):
-                    over.set()
+                try:
+                    task = ask("/task", {})
+                    if task is None or task.get("stop"):
+                        over.set()
+                        return
+                    if "wait" in task:
+                        time.sleep(task["wait"])
+                        continue
+                    scores, whys = [], []
+                    for fen in task["fens"]:
+                        pair = []
+                        for white, black in ((plus, minus), (minus, plus)):
+                            # Set before every game: an engine that failed is restarted with its defaults.
+                            set_tunables(plus, task["plus"])
+                            set_tunables(minus, task["minus"])
+                            r, why = sprt.play_game(fen, white, black, base_s, inc_s, nodes=nodes)
+                            score = r if white is plus else 1.0 - r
+                            if why.startswith(("time forfeit", "engine error", "illegal")):
+                                why += " (theta-)" if score == 1.0 else " (theta+)"
+                            pair.append(score)
+                            whys.append(why)
+                        scores.append(pair)
+                    answer = ask("/result", {"task": task["task"], "scores": scores, "why": whys})
+                    played[0] += 2 * len(scores)
+                    if answer is None or answer.get("stop"):
+                        over.set()
+                finally:
+                    gate.leave()
         finally:
             plus.quit()
             minus.quit()
@@ -1972,37 +2130,44 @@ def play_test(link, cache, test, concurrency, sprt, plain=False):
             return
         try:
             while not over.is_set():
-                task = ask("/task", {})
-                if task is None or task.get("stop"):
-                    over.set()
+                if not gate.enter(over):
                     return
-                if "wait" in task:
-                    time.sleep(task["wait"])
-                    continue
-                results = []
-                for white, black in ((new, base), (base, new)):
-                    # Set before every game: an engine that failed is restarted with its defaults.
-                    set_tunables(new, tunables["new"])
-                    set_tunables(base, tunables["base"])
-                    results.append(sprt.play_game(task["fen"], white, black, base_s, inc_s, nodes=nodes, **game))
-                (r1, why1), (r2, why2) = results
-                if why1.startswith(("time forfeit", "engine error", "illegal")):
-                    why1 += " (new)" if r1 == 0.0 else " (base)"
-                if why2.startswith(("time forfeit", "engine error", "illegal")):
-                    why2 += " (new)" if r2 == 1.0 else " (base)"
-                answer = ask("/result", {"pair": task["pair"], "s1": r1, "s2": 1.0 - r2, "why1": why1, "why2": why2})
-                played[0] += 2
-                if answer is None or answer.get("stop"):
-                    over.set()
+                try:
+                    task = ask("/task", {})
+                    if task is None or task.get("stop"):
+                        over.set()
+                        return
+                    if "wait" in task:
+                        time.sleep(task["wait"])
+                        continue
+                    results = []
+                    for white, black in ((new, base), (base, new)):
+                        # Set before every game: an engine that failed is restarted with its defaults.
+                        set_tunables(new, tunables["new"])
+                        set_tunables(base, tunables["base"])
+                        results.append(sprt.play_game(task["fen"], white, black, base_s, inc_s, nodes=nodes, **game))
+                    (r1, why1), (r2, why2) = results
+                    if why1.startswith(("time forfeit", "engine error", "illegal")):
+                        why1 += " (new)" if r1 == 0.0 else " (base)"
+                    if why2.startswith(("time forfeit", "engine error", "illegal")):
+                        why2 += " (new)" if r2 == 1.0 else " (base)"
+                    answer = ask("/result", {"pair": task["pair"], "s1": r1, "s2": 1.0 - r2, "why1": why1, "why2": why2})
+                    played[0] += 2
+                    if answer is None or answer.get("stop"):
+                        over.set()
+                finally:
+                    gate.leave()
         finally:
             new.quit()
             base.quit()
 
     threads = [threading.Thread(target=spsa_thread if spsa else thread, daemon=True) for _ in range(concurrency)]
+    threading.Thread(target=watch_load, daemon=True).start()
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    finished.set()
     print(f"test {test['id']}: {'hub lost' if gone.is_set() else 'over'}, about {played[0]} games played here",
           flush=True)
     return not gone.is_set()
@@ -2105,7 +2270,8 @@ def work_main(args):
                 if test.get("kind") == "book":
                     clean_book(link, test, args.book_concurrency or args.concurrency, args.stockfish)
                 else:
-                    play_test(link, cache, test, args.concurrency, sprt, args.plain_build)
+                    play_test(link, cache, test, args.concurrency, sprt, args.plain_build,
+                              load_aware=not args.ignore_load, spare=args.spare)
             except Exception as e:  # a failed build or download: say so, and leave this test alone
                 print(f"test {test['id']}: {e}", file=sys.stderr, flush=True)
                 failed = test["id"]
@@ -2204,6 +2370,10 @@ def main():
     add_hub_args(w)
     w.add_argument("--concurrency", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                    help="games at once (default half the logical CPUs)")
+    w.add_argument("--spare", type=float, default=0.0,
+                   help="cores to leave free for other programs, beyond what they already use (default 0)")
+    w.add_argument("--ignore-load", action="store_true",
+                   help="play --concurrency games at once whatever else the machine is doing")
     w.add_argument("--name", default=platform.node() or "worker", help="how this worker is listed")
     w.add_argument("--cache", default=os.path.join("~", ".cache", "esper-fleet"), help="builds and downloads")
     w.add_argument("--stockfish", default="stockfish", help="Stockfish for book cleaning runs (default: on the PATH)")
