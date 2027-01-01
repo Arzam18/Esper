@@ -1684,15 +1684,12 @@ impl Engine {
         }
     }
 
-    /// Fast new-game reset for `ucinewgame`: ages all existing TT entries without
-    /// zeroing potentially gigabytes of RAM synchronously, and clears history tables.
+    /// `ucinewgame`: forget the last game, so that nothing left in the hash table
+    /// can affect the next one. The threads share the clearing, and a table that
+    /// no search has used yet is skipped.
     fn uci_new_game(&mut self) {
-        self.stop();
+        self.new_game();
         self.lag.lock().unwrap().reset();
-        self.tt.new_search();
-        if let Some(pool) = self.pool.as_mut() {
-            pool.clear();
-        }
     }
 
     fn eval(&mut self) {
