@@ -1219,7 +1219,7 @@ struct Entry {
     /// Piece-square plus threat contributions, one accumulator per perspective
     /// (as Stockfish keeps it): an update is one pass, the output reads one array.
     acc: [Acc; 2],
-    acc_ok: [bool; 2],
+    acc_key: [u64; 2],
     /// The step from the previous ply cannot be done incrementally.
     psq_refresh: [bool; 2],
     tp_refresh: [bool; 2],
@@ -2065,7 +2065,7 @@ impl NnueState {
         for _ in 0..max_ply {
             entries.push(Entry {
                 acc: [Acc([0; L1]); 2],
-                acc_ok: [false; 2],
+                acc_key: [0; 2],
                 psq_refresh: [true; 2],
                 tp_refresh: [true; 2],
                 psq_diff_ok: [false; 2],
@@ -2117,7 +2117,7 @@ impl NnueState {
             return s.reset();
         }
         let e = &mut self.entries[0];
-        e.acc_ok = [false; 2];
+        e.acc_key = [0; 2];
         e.psq_refresh = [true; 2];
         e.tp_refresh = [true; 2];
         e.psq_diff_ok = [false; 2];
@@ -2139,7 +2139,6 @@ impl NnueState {
         }
         let cur = &mut self.entries[j];
         let (p0, p1) = (&stack[j - 1], &stack[j]);
-        cur.acc_ok = [false; 2];
         cur.psq_diff_ok = [false; 2];
         cur.tp_diff_ok = false;
         cur.mv = mv;
@@ -2234,7 +2233,7 @@ impl NnueState {
             c.by_color = pos.by_color;
             c.by_type = pos.by_type;
         }
-        e.acc_ok[persp] = true;
+        e.acc_key[persp] = pos.key;
     }
 
     /// Rebuild the accumulator of `persp` at `ply` from the caches: the piece-square
@@ -2315,7 +2314,7 @@ impl NnueState {
         for (d, t) in e.acc[persp].0.iter_mut().zip(tacc.0.iter()) {
             *d = d.wrapping_add(*t);
         }
-        e.acc_ok[persp] = true;
+        e.acc_key[persp] = pos.key;
     }
 
     /// After a refresh at `ply`, undo the moves back to `boundary` (the ply whose
@@ -2340,7 +2339,7 @@ impl NnueState {
             let adds = row_ptrs(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut abuf);
             let subs = row_ptrs(net, cur.tp_adds[persp].as_slice(), cur.psq_adds[persp].as_slice(), &mut sbuf);
             apply_ptrs(&mut prev.acc[persp], &cur.acc[persp], adds, subs);
-            prev.acc_ok[persp] = true;
+            prev.acc_key[persp] = stack[t - 1].key;
         }
     }
 
@@ -2404,12 +2403,18 @@ impl NnueState {
             adds,
             subs,
         );
-        cur.acc_ok[persp] = true;
+        cur.acc_key[persp] = stack[ply].key;
+    }
+
+    #[inline(always)]
+    fn is_acc_ok(&self, stack: &[Position], ply: usize, persp: usize) -> bool {
+        let k = stack[ply].key;
+        k != 0 && self.entries[ply].acc_key[persp] == k
     }
 
     #[inline(never)]
     fn ensure(&mut self, stack: &[Position], ply: usize, persp: usize) {
-        if self.entries[ply].acc_ok[persp] {
+        if self.is_acc_ok(stack, ply, persp) {
             return;
         }
         let can_hybrid = HYBRID && popcount(stack[ply].occ()) >= HYBRID_MIN_PIECES;
@@ -2419,7 +2424,7 @@ impl NnueState {
         // the same king square and PSQ block.
         let mut fill_boundary = 0usize;
         let mut k = ply;
-        while !self.entries[k].acc_ok[persp] {
+        while !self.is_acc_ok(stack, k, persp) {
             let e = &self.entries[k];
             if k == 0 || e.tp_refresh[persp] {
                 self.refresh(&stack[ply], ply, persp);
@@ -2475,7 +2480,7 @@ impl NnueState {
                 )
             };
             apply_ptrs(&mut cur.acc[persp], &prev.acc[persp], adds, subs);
-            cur.acc_ok[persp] = true;
+            cur.acc_key[persp] = stack[j].key;
         }
     }
 
@@ -2494,12 +2499,14 @@ impl NnueState {
         // as persp 0's indices are ready, overlapping DRAM latency with persp 1's
         // indexing and both perspectives' PSQ diffs.
         if ply > 0 {
+            let k_prev = stack[ply - 1].key;
+            let k_cur = stack[ply].key;
             let (lo, hi) = self.entries.split_at_mut(ply);
             let (prev, cur) = (&lo[ply - 1], &mut hi[0]);
-            if !cur.acc_ok[0]
-                && !cur.acc_ok[1]
-                && prev.acc_ok[0]
-                && prev.acc_ok[1]
+            if (k_cur == 0 || (cur.acc_key[0] != k_cur && cur.acc_key[1] != k_cur))
+                && k_prev != 0
+                && prev.acc_key[0] == k_prev
+                && prev.acc_key[1] == k_prev
                 && !cur.psq_refresh[0]
                 && !cur.psq_refresh[1]
                 && !cur.tp_refresh[0]
@@ -2507,7 +2514,7 @@ impl NnueState {
             {
                 if cur.mv.is_none() {
                     cur.acc = prev.acc;
-                    cur.acc_ok = [true, true];
+                    cur.acc_key = [k_cur; 2];
                 } else {
                     let net = &*self.net;
                     let (p0, p1) = (&stack[ply - 1], &stack[ply]);
@@ -2542,7 +2549,7 @@ impl NnueState {
                         let subs = row_ptrs_opt::<false>(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut sbuf);
                         apply_ptrs(&mut cur.acc[persp], &prev.acc[persp], adds, subs);
                     }
-                    cur.acc_ok = [true, true];
+                    cur.acc_key = [k_cur; 2];
                 }
             } else {
                 for persp in 0..2 {

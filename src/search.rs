@@ -1376,7 +1376,7 @@ impl Picker {
         out
     }
 
-    /// Quiet moves: history tables, threats by lesser pieces and checks.
+    /// Quiet moves: history tables and threats by lesser pieces.
     fn score_quiets(&mut self, s: &Searcher, ply: usize, pos: &Position, at: usize) -> usize {
         let gen_end = self.gen_into(pos, at, false, true);
         if gen_end == at {
@@ -1387,7 +1387,6 @@ impl Picker {
 
         // Squares attacked by enemy pieces of lesser value than the mover.
         let mut lesser = [0u64; 8];
-        let mut checks = [0u64; 7];
         if detailed {
             let ti = s.threat_info(ply);
             let (pawn_att, minor_att, rook_att) = (ti.pawn, ti.minor, ti.rook);
@@ -1395,7 +1394,6 @@ impl Picker {
             lesser[BISHOP] = pawn_att;
             lesser[ROOK] = pawn_att | minor_att;
             lesser[QUEEN] = lesser[ROOK] | rook_att;
-            checks = s.check_info(ply).squares;
         }
 
         let c1 = s.cont_row(ply, 1);
@@ -1452,10 +1450,6 @@ impl Picker {
                 if lt != 0 {
                     let threat = (lt & bit(from) != 0) as i32 - (lt & bit(to) != 0) as i32;
                     v += PIECE_VALUE[pt] * tune::T_OrdQuietThreat.get() * threat;
-                }
-                debug_assert!(pt < 7);
-                if unsafe { *checks.get_unchecked(pt) } & bit(to) != 0 && pos.see_ge(m, -tune::T_OrdCheckSee.get()) {
-                    v += tune::T_OrdCheckBonus.get();
                 }
             }
             if ply < LOW_PLY_SIZE {
@@ -2280,14 +2274,6 @@ impl Searcher {
             (6, tune::T_ContW6.get()),
         ];
         // Entries that already agree with each other reinforce the update.
-        let consistency: [i32; 6] = [
-            tune::T_ContAgree0.get(),
-            tune::T_ContAgree1.get(),
-            tune::T_ContAgree2.get(),
-            tune::T_ContAgree3.get(),
-            tune::T_ContAgree4.get(),
-            tune::T_ContAgree5.get(),
-        ];
         let mut positive = 0;
         for (back, weight) in weights {
             if in_check && back > 2 {
@@ -2301,7 +2287,8 @@ impl Searcher {
                     if ld(e) > 0 {
                         positive += 1;
                     }
-                    let b = bonus * weight * consistency[positive] / 65536 + tune::T_ContNearBonus.get() * (back < 2) as i32;
+                    let mult = tune::T_ContAgreeBase.get() + tune::T_ContAgreeStep.get() * positive;
+                    let b = bonus * weight * mult / 65536 + tune::T_ContNearBonus.get() * (back < 2) as i32;
                     hist_update_at(e, b, CONT_HIST_LIMIT);
                 }
             }
@@ -3023,7 +3010,7 @@ impl Searcher {
                     || (bound == BOUND_UPPER && v <= alpha)
                 {
                     let d = (depth + 6).min(MAX_PLY as i32 - 1);
-                    self.tt.store(pos.tt_key(), Move::NONE, score_to_tt(v, ply), NONE, d, bound, tt_pv);
+                    self.tt.store(pos.tt_key(), Move::NONE, score_to_tt(v, ply), raw_eval, d, bound, tt_pv);
                     return v;
                 }
                 // In PV nodes keep searching for the line, bounded by the verdict.
@@ -3393,7 +3380,7 @@ impl Searcher {
                 && !(SF_SHUFFLING && self.is_shuffling(ply, m))
                 && !self.seek_mate
             {
-                let margin = (tune::T_SingularMargin.get() * depth + tune::T_SingularTtPv.get() * (tt_pv && !pv_node) as i32 * depth) / 1024;
+                let margin = (tune::T_SingularMargin.get() + tune::T_SingularTtPv.get() * (tt_pv && !pv_node) as i32) * depth / 1024;
                 let s_beta = tt_score - margin;
                 unsafe { &mut *ssp }.excluded = m;
                 let v = self.search::<false>(ply, s_beta - 1, s_beta, (depth - 1) / 2, cut_node);
@@ -3511,7 +3498,7 @@ impl Searcher {
                 if tt_move.is_none() {
                     r += tune::T_FullNoTtMove.get();
                 }
-                let d = new_depth - (r > tune::T_FullReduce1.get()) as i32 - (r > tune::T_FullReduce2.get() && new_depth > 2) as i32;
+                let d = new_depth - (r > tune::T_FullReduce.get()) as i32 * (1 + (new_depth > 2) as i32);
                 score = -self.search::<false>(ply + 1, -alpha - 1, -alpha, d, !cut_node);
             } else {
                 score = alpha + 1;
@@ -3661,11 +3648,21 @@ impl Searcher {
                 scale += tune::T_PriorEval.get() * (!in_check && static_eval != NONE && best <= static_eval - tune::T_PriorEvalMargin.get()) as i32;
                 scale += tune::T_PriorPrevEval.get() * (!prev_in_check && prev.static_eval != NONE && best <= -prev.static_eval - tune::T_PriorPrevEvalMargin.get()) as i32;
                 let scaled = (tune::T_PriorBonusDepth.get() * depth - tune::T_PriorBonusOffset.get()).min(tune::T_PriorBonusMax.get()) * scale.max(0);
-                self.update_cont(ply - 1, prev_in_check, prev.cont, scaled * tune::T_PriorCont.get() / 16384);
-                hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], scaled * tune::T_PriorMain.get() / 32768, MAIN_HIST_LIMIT);
-                if prev.cont / 64 & 7 != PAWN && !prev.mv.is_promo() {
-                    let i = self.pawn_hist_base(&pos) + prev.cont;
-                    hist_update_at(&self.hist.pawn_hist[i], scaled * tune::T_PriorPawn.get() / 8192, PAWN_HIST_LIMIT);
+                if scaled == 0 {
+                    if ply >= 2 {
+                        let c = self.ss[ply - 2].cont;
+                        if c != NO_CONT {
+                            let base = (self.ss[ply - 2].cont_block * 1024 + c) * 1024;
+                            hist_update_at(&self.hist.cont_hist[base + prev.cont], tune::T_ContNearBonus.get(), CONT_HIST_LIMIT);
+                        }
+                    }
+                } else {
+                    self.update_cont(ply - 1, prev_in_check, prev.cont, scaled * tune::T_PriorCont.get() / 16384);
+                    hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], scaled * tune::T_PriorMain.get() / 32768, MAIN_HIST_LIMIT);
+                    if prev.cont / 64 & 7 != PAWN && !prev.mv.is_promo() {
+                        let i = self.pawn_hist_base(&pos) + prev.cont;
+                        hist_update_at(&self.hist.pawn_hist[i], scaled * tune::T_PriorPawn.get() / 8192, PAWN_HIST_LIMIT);
+                    }
                 }
             } else if prev.cont != NO_CONT {
                 // A capture: credit it in the capture history, under the entry
@@ -4211,6 +4208,11 @@ impl Searcher {
             }
             iter_values[iter_idx] = best;
             iter_idx = (iter_idx + 1) & 3;
+            if let Some(mt) = self.movetime {
+                if !pondering && self.start.elapsed().as_millis() as u64 >= mt {
+                    break;
+                }
+            }
             if let Some(n) = self.limits.nodes {
                 if self.shared.total_nodes(self.threads) >= n {
                     break;
