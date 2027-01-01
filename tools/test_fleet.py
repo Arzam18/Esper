@@ -125,6 +125,77 @@ class Standard(unittest.TestCase):
                 make_spec(variant=variant, option=["UCI_Chess960=true"])
 
 
+class Load(unittest.TestCase):
+    """LoadGate: games only on the cores other programs leave free."""
+
+    def gate(self, other, slots=10, cpus=12, threads=1, spare=0):
+        """A gate on a machine where other programs want `other[0]` cores, and its log."""
+        said = []
+        g = fleet.LoadGate(slots, threads, spare, cpus=cpus, say=said.append,
+                           demand=lambda: other[0] + g.ours_now)
+        g.ours_now = 0.0
+        return g, said
+
+    def run_gate(self, g, steps=60):
+        """Let it settle: the games it allows are played, and count in the machine's load."""
+        over = threading.Event()
+        for _ in range(steps):
+            while g.held < g.allowed:
+                self.assertTrue(g.enter(over))
+            while g.held > g.allowed:
+                g.leave()
+            g.step(5.0)
+            g.ours_now = g.ours  # the load average follows this worker's games as slowly as the gate's own average
+
+    def test_idle_machine_plays_everything(self):
+        g, said = self.gate([0.0])
+        self.run_gate(g)
+        self.assertEqual(g.allowed, 10)
+        self.assertEqual(said, [])
+
+    def test_full_machine_plays_nothing_then_comes_back(self):
+        other = [12.0]  # a bot searching on all 12 cores
+        g, said = self.gate(other)
+        self.run_gate(g)
+        self.assertEqual((g.allowed, g.held), (0, 0))
+        self.assertIn("playing 0 of 10", said[-1])
+        other[0] = 0.0
+        self.run_gate(g)
+        self.assertEqual(g.allowed, 10)
+        self.assertIn("playing 10 of 10", said[-1])
+
+    def test_shares_a_partly_busy_machine(self):
+        g, _ = self.gate([4.0])
+        self.run_gate(g)
+        self.assertEqual(g.allowed, 8)
+        g, _ = self.gate([4.0], spare=2)
+        self.run_gate(g)
+        self.assertEqual(g.allowed, 6)
+
+    def test_threads_take_that_many_cores(self):
+        g, _ = self.gate([3.0], slots=3, threads=4)  # 9 cores free: two 4-thread games
+        self.run_gate(g)
+        self.assertEqual(g.allowed, 2)
+
+    def test_unmeasured_machine_plays_everything(self):
+        g = fleet.LoadGate(4, demand=None)
+        g.step(5.0)
+        self.assertEqual(g.allowed, 4)
+
+    def test_a_held_back_thread_leaves_when_the_test_ends(self):
+        g = fleet.LoadGate(1, cpus=4, demand=lambda: 8.0)
+        g.step(5.0)
+        self.assertEqual(g.allowed, 0)
+        over = threading.Event()
+        threading.Timer(0.2, over.set).start()
+        self.assertFalse(g.enter(over))
+
+    def test_this_machine_can_be_measured(self):
+        demand, _ = fleet.machine_demand()
+        self.assertIsNotNone(demand)
+        self.assertGreaterEqual(demand(), 0.0)
+
+
 class HubAndWorker(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -156,6 +227,21 @@ class HubAndWorker(unittest.TestCase):
         self.assertEqual(old.json("/test")["id"], s["id"])
         self.assertNotIn("variant", old.json("/test"))
         self.assertIn("fen", old.json("/task", {"test": s["id"]}))
+
+    def test_result_names_the_workers_that_lost_on_time(self):
+        s = make_spec(max_games=4)
+        w = self.served.link()
+        fleet.send_spec(w, s, {})
+        for why1 in ("time forfeit (new)", "checkmate"):
+            task = w.json("/task", {"test": s["id"]})
+            w.json("/result", {"test": s["id"], "pair": task["pair"], "s1": 0.0, "s2": 0.5,
+                               "why1": why1, "why2": "threefold_repetition"})
+        summary = fleet.forfeit_warning({"time forfeit (new)": 1, "checkmate": 1}, {"w": 1})
+        self.assertEqual(summary, ["  WARNING: 1 games lost on time (w 1)"])
+        self.assertIn("WARNING: 1 games lost on time (w 1)", "\n".join(w.json("/status")["recent"]))
+        # A result saved before workers were recorded still reads.
+        self.assertEqual(fleet.forfeit_warning({"time forfeit (base)": 2}, {}), ["  WARNING: 2 games lost on time"])
+        self.assertEqual(fleet.forfeit_warning({"checkmate": 2}, {}), [])
 
     def test_hub_refuses_what_it_cannot_run(self):
         s = dict(make_spec(variant="chess960"), variant="atomic")
